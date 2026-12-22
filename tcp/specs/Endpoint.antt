@@ -173,6 +173,8 @@ Offers old new t window =
 
 -- Any segment behind the handshake. `t` is the state once it is sent.
 pub record Says (old new : Endpoint) (t : Tcb) (s : Segment) : Type 0 where
+  -- There is a RCV.NXT to acknowledge.
+  pub after_syn : is_following t.state ≡ true
   pub plain : (s.control.syn ≡ false) × (s.control.rst ≡ false) × (s.control.ack ≡ true)
   pub acknowledgment : s.control.acknowledgment ≡ t.rcv % 4294967296
   pub window : window_of t s.window ≤ t.rcv_wnd

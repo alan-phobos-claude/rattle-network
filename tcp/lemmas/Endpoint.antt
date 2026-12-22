@@ -3,25 +3,26 @@
 -- What the steps inside of endpoint.rt promise each other, and what follows from the state machine's rules for them.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleGenerated.Prelude use Err, Ok, ◌≢◌, ◌⊎◌
+from RattleGenerated.Prelude use Err, Ok, inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
 from Rattle.tcp.specs.Endpoint use
-    Begins, IsSize, Offers, Reads, Sending, Sound, Speaks, Tells, header_len, is_waiting, text_at, window_of
+    Begins, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, resets, same, says, sends, header_len, is_following, is_waiting, text_at, window_of
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Receive use Consumes, Puts, Starts as StartsReceive, Within
-from Rattle.tcp.specs.Send use Frees as FreesSend
-from Rattle.tcp.specs.State use Becomes, Fills, Frees, Is, Listens, Synchronized, Tcb, accepts, is_some, is_time_wait, largest_window, max, one, opened
+from Rattle.tcp.specs.Send use Advances, Frees as FreesSend, Holds as HoldsSent
+from Rattle.tcp.specs.State use Becomes, Fills, Frees, Is, Listens, Synchronized, Sends, Tcb, Valid, accepts, is_some, is_time_wait, largest_window, max, may_send, may_send_fin, one, opened, closed
 from Rattle.tcp.specs.State use Segment as Arrival
 from Rattle.tcp.specs.Timer use Needs, answered
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
-    Closed, Loss, Open, SynReceived, SynSent,
-    congestion-Congestion as Congestion, endpoint-Config as Config, endpoint-Endpoint as Endpoint,
-    endpoint-Segment as Segment, endpoint-Stamps as Stamps, receive-Receive as Receive, receive-Run as Run, seq-Part as Part, state-Connection as Connection, state-Terms as Terms
+    Closed, Loss, Nothing, Open, SynReceived, SynSent,
+    congestion-Congestion as Congestion, endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint,
+    endpoint-Segment as Segment, endpoint-Stamps as Stamps, receive-Receive as Receive, receive-Run as Run, send-Send as Send, seq-Part as Part, state-Connection as Connection, state-Terms as Terms,
+    timer-Timer as Timer
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from native.Bits use two-pow-le-two-pow
 from native.Bool use eqb, ltb
 from native.Nat use mul-le-mul_right
@@ -95,6 +96,7 @@ pub record TimesOut (c : Config) (old new : Endpoint) : Type 0 where
 
 -- Text and maybe the FIN, `offset` bytes from SND.UNA on, which are in flight now.
 pub record Chosen (e : Endpoint) (t : Tcb) (offset count : ℕ) (fin : Bool) : Type 0 where
+  pub after_syn : is_following t.state ≡ true
   pub text : text_at t ≡ t.una
   pub some : 0 < count + one fin
   pub here : offset + count ≤ e.send.sent
@@ -206,14 +208,14 @@ pub window-is : (room promised step wanted units more value p : ℕ) → promise
     → (value ≤ more) × ((value ≡ more) ⊎ (value ≡ 65535))
     → (value * p ≤ room) × ((promised ≤ value * p) ⊎ ((room < value * p + p) ⊎ (value ≡ 65535)))
       × (promised + p ≤ value * p → step ≤ room - promised)
-window-is room promised step wanted units more value p fits from unit is rounds says =
-    let below : value * p ≤ more * p = mul-le-mul_right p says.0 in
+window-is room promised step wanted units more value p fits from unit is rounds most =
+    let below : value * p ≤ more * p = mul-le-mul_right p most.0 in
     let down : (units * p ≤ wanted) × (wanted < units * p + p) = rw is omega in
     let up : (more ≡ units + 1) → more * p ≡ units * p + p = λ e. rw e omega in
     let same : (more ≡ units) → more * p ≡ units * p = λ e. rw e refl in
     let all : value ≡ more → value * p ≡ more * p = λ e. rw e refl in
     (grind only (below, down, up, same, fits, from, rounds)
-    , grind only (below, down, up, same, fits, from, rounds, says.1, all)
+    , grind only (below, down, up, same, fits, from, rounds, most.1, all)
     , grind only (below, down, up, same, fits, from, rounds))
 
 -- ---- What the user does
@@ -224,13 +226,6 @@ with_received e c r = record {
   connection = c; send = e.send; receive = r; congestion = e.congestion; timer = e.timer; edge = e.edge; answer = e.answer;
   resend = e.resend; stamps = e.stamps;
 }
-
--- Every position stays but RCV.NXT, RCV.WND and SND.WL1.
-abbrev pub SameText : Tcb → Tcb → Type 0
-SameText t t' = (t'.iss ≡ t.iss) × (t'.una ≡ t.una) × (t'.nxt ≡ t.nxt) × (t'.fin_sent ≡ t.fin_sent)
-
-pub same-text : (t t' : Tcb) → SameText t t' → text_at t' ≡ text_at t
-same-text t t' same = grind only (same)
 
 within-more : (small large : ℕ) (runs : List Run) → Within small runs → small ≤ large → Within large runs
 within-more small large runs within more k low busy =
@@ -326,4 +321,345 @@ stamped c incoming e stamps t begins may = record {
   theirs = λ state stream ring.
     let follows = begins.theirs state stream ring in
     record { holds = follows.holds; next = follows.next };
+}
+
+-- ---- New text, and the FIN
+
+abbrev pub with_sent : Endpoint → Connection → Send → Congestion → Timer → Endpoint
+with_sent e d s g t = record {
+  connection = d; send = s; receive = e.receive; congestion = g; timer = t; edge = e.edge; answer = e.answer;
+  resend = e.resend; stamps = e.stamps;
+}
+
+-- `n` bytes and maybe the FIN may be sent, and are few enough.
+pub record IsReady (e : Endpoint) (t : Tcb) (n : ℕ) (fin : Bool) : Type 0 where
+  pub may : may_send t ≡ true
+  pub ends : fin ≡ true → (may_send_fin t.state ≡ true) × (e.send.sent + n ≡ e.send.len)
+  pub some : 0 < n + one fin
+  pub here : e.send.sent + n ≤ e.send.len
+  pub window : t.nxt - t.una + n + one fin ≤ max t.wnd 1
+  pub short : n ≤ e.congestion.mss
+
+abbrev pub IsAlike : Congestion → Congestion → Type 0
+IsAlike old new = IsSoundCongestion new × (new.mss ≡ old.mss) × (new.phase ≡ old.phase) × (new.recover ≡ old.recover)
+
+pub text-after : (n : ℕ) (fin : Bool) (t t' : Tcb) → Valid t → may_send t ≡ true → Sends n fin t t' → 0 < n + one fin
+    → (text_at t ≡ t.una) × (text_at t' ≡ t.una) × (t.fin_sent ≡ false)
+text-after n fin t t' valid may does busy = grind only (valid.starts, valid.sent, may, does, busy)
+
+pub picks-new : (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (d : Connection) (s : Send) (g : Congestion) (m : Timer)
+      (offset n : ℕ) (fin : Bool) (t : Tcb)
+    → Sound c incoming outgoing e t → IsReady e t n fin → offset ≡ t.nxt - t.una
+    → Becomes e.connection d (Sends n fin) → Advances e.send s n → IsAlike e.congestion g → IsSoundTimer c.timers m
+    → (t' : Tcb) × Picks c incoming outgoing e (with_sent e d s g m) (some (offset, n, fin)) t t'
+picks-new c incoming outgoing e d s g m offset n fin t was ready at becomes moves alike timer =
+  let after = becomes t was.is in
+  let u = after.0 in
+  let does = after.2 in
+  let valid = was.is.valid in
+  let texts = text-after n fin t u valid ready.may does ready.some in
+  (u, record {
+    sound = record {
+      is = after.1;
+      send = moves.sound outgoing was.send;
+      sent = grind only (was.sent, moves.sent, does, texts);
+      last = grind only (moves.sent, moves.len, does, ready.ends, ready.here);
+      receive = was.receive;
+      early = grind only (was.early, does);
+      room = grind only (was.room, does);
+      wide = grind only (was.wide, does);
+      waiting = within-more t.rcv_wnd u.rcv_wnd e.receive.runs was.waiting (grind only (does));
+      congestion = alike.0;
+      mss = grind only (was.mss, alike, does);
+      recover = grind only (was.recover, alike, does, valid.sent);
+      opening = grind only (was.opening, alike, does);
+      timer = timer;
+      stamps = grind only (was.stamps, does);
+    };
+    does = sends n fin (ready.may, grind only (ready.window, valid.sent), λ is. (ready.ends is).0) does;
+    ours = λ stream ring holds.
+      subst (λ at. HoldsSent stream at s ring) (texts.0 ∙ sym texts.1) (moves.holds stream (text_at t) ring holds);
+    theirs = refl;
+    edge = refl;
+    choice = record {
+      after_syn = grind only (ready.may, valid.suits, does);
+      text = grind only (texts, does);
+      some = ready.some;
+      here = grind only (was.sent, moves.sent, texts, at);
+      ends = grind only (was.sent, moves.sent, texts, at, does, valid.sent);
+      in_window = grind only (ready.window, at, does);
+      short = grind only (ready.short, alike);
+    };
+  })
+
+-- What stays if only the timers and congestion control change, and which timestamps we know.
+abbrev pub with_events : Endpoint → Congestion → Timer → (edge : ℕ) → Answer → (resend : Bool) → Stamps → Endpoint
+with_events e g m edge answer resend stamps = record {
+  connection = e.connection; send = e.send; receive = e.receive; congestion = g; timer = m; edge = edge; answer = answer;
+  resend = resend; stamps = stamps;
+}
+
+pub still : (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (g : Congestion) (m : Timer) (edge : ℕ) (answer : Answer)
+      (resend : Bool) (stamps : Stamps) (t : Tcb)
+    → Sound c incoming outgoing e t
+    → IsSoundCongestion g → g.mss ≡ e.congestion.mss → IsBehind g (t.nxt - t.una) → (t.una ≡ t.iss → g.phase ≡ Open)
+    → IsSoundTimer c.timers m → (stamps.is_on ≡ true → e.stamps.is_on ≡ true)
+    → Sound c incoming outgoing (with_events e g m edge answer resend stamps) t
+still c incoming outgoing e g m edge answer resend stamps t was sound mss behind opening timer on = record {
+  is = was.is; send = was.send; sent = was.sent; last = was.last; receive = was.receive; early = was.early;
+  room = was.room; wide = was.wide; waiting = was.waiting; congestion = sound; mss = grind only (was.mss, mss);
+  recover = behind; opening = opening; timer = timer; stamps = λ is. was.stamps (on is);
+}
+
+-- What is in flight already goes out again.
+pub picks-old : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (offset n : ℕ) (fin : Bool) (t : Tcb)
+    → Sound c incoming outgoing e t → Sound c incoming outgoing e' t
+    → (e'.send ≡ e.send) × (e'.receive ≡ e.receive) × (e'.edge ≡ e.edge)
+    → t.iss < t.una → t.state ≢ Closed → 0 < n + one fin → offset + n ≤ e.send.sent
+    → (fin ≡ true → (t.fin_sent ≡ true) × (t.una < t.nxt) × (offset + n ≡ e.send.sent))
+    → t.una < t.nxt
+    → offset + n + one fin ≤ max t.wnd 1 → n ≤ e'.congestion.mss
+    → Picks c incoming outgoing e e' (some (offset, n, fin)) t t
+picks-old c incoming outgoing e e' offset n fin t was is alike acked lives busy here ends flies window short = record {
+  sound = is;
+  does = same refl;
+  ours = λ stream ring holds. subst (λ s. HoldsSent stream (text_at t) s ring) (sym alike.0) holds;
+  theirs = alike.1;
+  edge = alike.2;
+  choice = record {
+    after_syn = grind only (was.is.valid.suits, acked, lives);
+    text = grind only (acked, flies);
+    some = busy;
+    here = grind only (here, alike);
+    ends = grind only (ends, alike);
+    in_window = window;
+    short = short;
+  };
+}
+
+pub advances-none : (s : Send) → Advances s s 0
+advances-none s = record { sent = omega; len = refl; sound = λ size sound. sound; holds = λ stream una ring holds. holds }
+
+-- The same connection and buffers, whatever else has changed.
+pub still-as : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (t : Tcb)
+    → Sound c incoming outgoing e t
+    → SameConnection e e' × SameBuffers e e' × (e'.stamps.is_on ≡ e.stamps.is_on)
+    → IsSoundCongestion e'.congestion × (e'.congestion.mss ≡ e.congestion.mss) × IsBehind e'.congestion (t.nxt - t.una)
+      × (t.una ≡ t.iss → e'.congestion.phase ≡ Open)
+    → IsSoundTimer c.timers e'.timer
+    → Sound c incoming outgoing e' t
+still-as c incoming outgoing e e' t was alike congestion timer = record {
+  is = rw alike.0 was.is;
+  send = rw alike.1.0 was.send;
+  sent = rw alike.1.0 was.sent;
+  last = rw alike.1.0 was.last;
+  receive = rw alike.1.1 was.receive;
+  early = rw alike.1.1 was.early;
+  room = rw alike.1.1 was.room;
+  wide = rw alike.1.1 was.wide;
+  waiting = rw alike.1.1 was.waiting;
+  congestion = congestion.0;
+  mss = grind only (was.mss, congestion.1);
+  recover = congestion.2;
+  opening = congestion.3;
+  timer = timer;
+  stamps = λ on. was.stamps (grind only (on, alike.2));
+}
+
+pub kept-sound : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (t : Tcb)
+    → Sound c incoming outgoing e t → Keeps e e' → IsSoundTimer c.timers e'.timer → Sound c incoming outgoing e' t
+kept-sound c incoming outgoing e e' t was keeps timer =
+  still-as c incoming outgoing e e' t was (keeps.0, keeps.1, keeps.3)
+    (rw keeps.2 was.congestion, rw keeps.2 refl, rw keeps.2 was.recover, rw keeps.2 was.opening) timer
+
+pub times-out-sound : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (t : Tcb)
+    → Sound c incoming outgoing e t → TimesOut c e e' → Sound c incoming outgoing e' t
+times-out-sound c incoming outgoing e e' t was out =
+  still-as c incoming outgoing e e' t was (out.same.0, out.same.1, out.same.2)
+    (out.congestion.0, out.congestion.1, out.recover t was.is was.recover,
+      λ at. out.ordinary (grind only (was.is.syn_acked, at)) ∙ was.opening at) out.timer
+
+pub cut-sound : (c : Config) (incoming outgoing sequence offset n : ℕ) (fin : Bool) (e e' : Endpoint) (s : Segment) (t : Tcb)
+    → Sound c incoming outgoing e t → Cuts e e' sequence offset n fin s → Sound c incoming outgoing e' t
+cut-sound c incoming outgoing sequence offset n fin e e' s t was cuts =
+  still-as c incoming outgoing e e' t was (cuts.same.0, cuts.same.1, cuts.same.3)
+    (rw cuts.same.2 was.congestion, rw cuts.same.2 refl, rw cuts.same.2 was.recover, rw cuts.same.2 was.opening)
+    (rw cuts.timer (grind only (was.timer)))
+
+pub closed-sound : (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (d : Connection) (t : Tcb)
+    → Sound c incoming outgoing e t → Is d (closed t) → Sound c incoming outgoing (with_received e d e.receive) (closed t)
+closed-sound c incoming outgoing e d t was is = record {
+  is = is; send = was.send; sent = was.sent; last = was.last; receive = was.receive; early = grind; room = was.room;
+  wide = was.wide; waiting = was.waiting; congestion = was.congestion; mss = was.mss; recover = was.recover;
+  opening = was.opening; timer = was.timer; stamps = was.stamps;
+}
+
+some-injective : {a b : Segment} → some a ≡ some b → a ≡ b
+some-injective {a} is = ap (elim [ none ↦ a | some b ↦ b ]) is
+
+-- ---- Segments behind the handshake. `e` is from before all, and `m` from just before the header was made.
+
+abbrev pub SameSides : Endpoint → Endpoint → Type 0
+SameSides e m = SameBuffers e m × (m.edge ≡ e.edge)
+
+pub says-text : (c : Config) (incoming outgoing sequence offset n : ℕ) (fin : Bool) (e b m e' : Endpoint) (s : Segment) (t u : Tcb)
+    → SameSides e b → Picks c incoming outgoing b m (some (offset, n, fin)) t u
+    → sequence ≡ (m.connection.unacked + offset) % 4294967296
+    → Cuts m e' sequence offset n fin s
+    → Unusually c incoming outgoing e e' (some s) t u
+says-text c incoming outgoing sequence offset n fin e b m e' s t u alike picks at cuts =
+  let is = picks.sound in
+  let chosen = picks.choice in
+  let windows = cuts.window u is.is in
+  record {
+    sound = cut-sound c incoming outgoing sequence offset n fin m e' s u is cuts;
+    does = picks.does;
+    ours = λ stream ring holds. rw cuts.same.1.0 (picks.ours stream ring (rw alike.0.0 holds));
+    theirs = cuts.same.1.1 ∙ picks.theirs ∙ alike.0.1;
+    fits = λ s' is-s. subst (λ s. header_len s + s.count ≤ max (20 + c.mss) 40) (some-injective is-s)
+      (grind only (cuts.options, cuts.text, chosen.short, is.mss, is.stamps));
+    what = says (record {
+      after_syn = chosen.after_syn;
+      plain = grind only (cuts.control);
+      acknowledgment = grind only (cuts.control, is.is.rcv);
+      window = windows.0;
+      offers = λ edge number. windows.1 edge (number ∙ sym (picks.edge ∙ alike.1));
+      here = grind only (chosen.here, cuts.text, cuts.same);
+      sequence = λ _. rw chosen.text (omega (ap (λ control. control.sequence) cuts.control, at, is.is.una, cuts.text.0));
+      fin = grind only (chosen.ends, cuts.text, cuts.same);
+      in_window = λ _. grind only (chosen.in_window, cuts.text);
+      empty = grind only (chosen.some, cuts.text);
+    });
+  }
+
+pub says-ack : (c : Config) (incoming outgoing sequence : ℕ) (e m e' : Endpoint) (s : Segment) (t u : Tcb)
+    → (m.receive ≡ e.receive) × (m.edge ≡ e.edge) → Sound c incoming outgoing m u → Sending t u
+    → ((stream : ℕ → ℕ) (ring : List ℕ) → Speaks stream e ring t → Speaks stream m ring u)
+    → is_following u.state ≡ true
+    → (sequence ≡ u.nxt % 4294967296) ⊎ ((sequence + 1) % 4294967296 ≡ u.una % 4294967296)
+    → Cuts m e' sequence 0 0 false s
+    → Unusually c incoming outgoing e e' (some s) t u
+says-ack c incoming outgoing sequence e m e' s t u alike is does ours after at cuts =
+  let windows = cuts.window u is.is in
+  record {
+    sound = cut-sound c incoming outgoing sequence 0 0 false m e' s u is cuts;
+    does = does;
+    ours = λ stream ring holds. rw cuts.same.1.0 (ours stream ring holds);
+    theirs = cuts.same.1.1 ∙ alike.0;
+    fits = λ s' is-s. subst (λ s. header_len s + s.count ≤ max (20 + c.mss) 40) (some-injective is-s)
+      (grind only (cuts.options, cuts.text));
+    what = says (record {
+      after_syn = after;
+      plain = grind only (cuts.control);
+      acknowledgment = grind only (cuts.control, is.is.rcv);
+      window = windows.0;
+      offers = λ edge number. windows.1 edge (number ∙ sym alike.1);
+      here = grind only (cuts.text);
+      sequence = grind only (cuts.text);
+      fin = grind only (cuts.text);
+      in_window = grind only (cuts.text);
+      empty = λ _. grind only (cuts.control, at);
+    });
+  }
+
+pub nexts : (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (s : Segment) (t u : Tcb)
+    → Unusually c incoming outgoing e e' (some s) t u → Nexts c incoming outgoing e e' (some s) t u
+nexts c incoming outgoing e e' s t u is = record {
+  sound = is.sound; does = is.does; ours = is.ours; theirs = is.theirs; fits = is.fits; what = is.what
+}
+
+pub gives-up : (c : Config) (incoming outgoing : ℕ) (e m : Endpoint) (d : Connection) (result : Option Segment) (t u : Tcb)
+    → SameSides e m → Sound c incoming outgoing m t → Is d u → u ≡ closed t
+    → ((s : Segment) → result ≡ some s → IsReset s)
+    → (t' : Tcb) × Unusually c incoming outgoing e (with_received m d m.receive) result t t'
+gives-up c incoming outgoing e m d result t u alike was is ends is_reset = (closed t, record {
+    sound = closed-sound c incoming outgoing m d t was (rw ends at is);
+    does = gives_up refl;
+    ours = λ stream ring holds. rw alike.0.0 holds;
+    theirs = alike.0.1;
+    fits = λ s is-s. grind only (is_reset s is-s);
+    what = told result is_reset;
+  })
+  where
+    told : (result : Option Segment) → ((s : Segment) → result ≡ some s → IsReset s)
+        → Unusual e (with_received m d m.receive) t (closed t) result
+    told none is_reset = (inr refl, alike.1)
+    told (some s) is_reset = resets (is_reset s refl)
+
+-- What `unusual` has once it has seen to the timers.
+pub due-sound : (c : Config) (incoming outgoing : ℕ) (e m d : Endpoint) (t : Tcb)
+    → Sound c incoming outgoing e t → Keeps e m → IsSoundTimer c.timers m.timer → (d ≡ m) ⊎ TimesOut c m d
+    → Sound c incoming outgoing d t × SameSides e d × (d.connection ≡ e.connection)
+due-sound c incoming outgoing e m d t was keeps timer (inl is) =
+  rw is (kept-sound c incoming outgoing e m t was keeps timer, (keeps.1, keeps.4), keeps.0)
+due-sound c incoming outgoing e m d t was keeps timer (inr out) =
+  (times-out-sound c incoming outgoing m d t (kept-sound c incoming outgoing e m t was keeps timer) out,
+    ((out.same.1.0 ∙ keeps.1.0, out.same.1.1 ∙ keeps.1.1), out.same.3 ∙ keeps.4), out.same.0 ∙ keeps.0)
+
+pub from-earlier : (c : Config) (incoming outgoing : ℕ) (e b e' : Endpoint) (result : Option Segment) (t u : Tcb)
+    → SameSides e b → Unusually c incoming outgoing b e' result t u → Unusually c incoming outgoing e e' result t u
+from-earlier c incoming outgoing e b e' result t u alike is = record {
+  sound = is.sound;
+  does = is.does;
+  ours = λ stream ring holds. is.ours stream ring (rw alike.0.0 holds);
+  theirs = is.theirs ∙ alike.0.1;
+  fits = is.fits;
+  what = tells result is.what;
+}
+  where
+    tells : (result : Option Segment) → Unusual b e' t u result → Unusual e e' t u result
+    tells none what = (what.0, what.1 ∙ alike.1)
+    tells (some s) (resets is) = resets is
+    tells (some s) (opens is) = opens is
+    tells (some s) (says is) = says (record {
+      after_syn = is.after_syn; plain = is.plain; acknowledgment = is.acknowledgment; window = is.window;
+      offers = λ edge number. is.offers edge (number ∙ sym alike.1);
+      here = is.here; sequence = is.sequence; fin = is.fin; in_window = is.in_window; empty = is.empty;
+    })
+
+pub nothing-lost : (c : Config) (incoming outgoing : ℕ) (e b m : Endpoint) (t u : Tcb)
+    → SameSides e b → Picks c incoming outgoing b m none t u → Unusually c incoming outgoing e m none t u
+nothing-lost c incoming outgoing e b m t u alike is = record {
+  sound = is.sound;
+  does = is.does;
+  ours = λ stream ring holds. is.ours stream ring (rw alike.0.0 holds);
+  theirs = is.theirs ∙ alike.0.1;
+  fits = grind;
+  what = (inl is.choice, is.edge ∙ alike.1);
+}
+
+pub without-answer : (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (t : Tcb) → Sound c incoming outgoing e t
+    → Sound c incoming outgoing (with_events e e.congestion e.timer e.edge Nothing e.resend e.stamps) t
+without-answer c incoming outgoing e t was =
+  still c incoming outgoing e e.congestion e.timer e.edge Nothing e.resend e.stamps t was was.congestion refl was.recover was.opening
+    was.timer (λ on. on)
+
+-- What `next` has once there is no text to send. The connection may have ended.
+pub record Passed (c : Config) (incoming outgoing : ℕ) (e b : Endpoint) (t u : Tcb) : Type 0 where
+  pub sound : Sound c incoming outgoing b u
+  pub does : Sending t u
+  pub ours : (stream : ℕ → ℕ) (ring : List ℕ) → Speaks stream e ring t → Speaks stream b ring u
+  pub sides : (b.receive ≡ e.receive) × (b.edge ≡ e.edge)
+
+pub passed-usual : (c : Config) (incoming outgoing : ℕ) (e b : Endpoint) (t u : Tcb)
+    → Picks c incoming outgoing e b none t u → Passed c incoming outgoing e b t u
+passed-usual c incoming outgoing e b t u is = record { sound = is.sound; does = is.does; ours = is.ours; sides = (is.theirs, is.edge) }
+
+pub passed-unusual : (c : Config) (incoming outgoing : ℕ) (e b : Endpoint) (t u : Tcb)
+    → Unusually c incoming outgoing e b none t u → Passed c incoming outgoing e b t u
+passed-unusual c incoming outgoing e b t u is = record { sound = is.sound; does = is.does; ours = is.ours; sides = (is.theirs, is.what.1) }
+
+pub passed-settle : (c : Config) (incoming outgoing : ℕ) (e b m : Endpoint) (t u : Tcb)
+    → Passed c incoming outgoing e b t u → Keeps b m → IsSoundTimer c.timers m.timer → Passed c incoming outgoing e m t u
+passed-settle c incoming outgoing e b m t u is keeps timer = record {
+  sound = kept-sound c incoming outgoing b m u is.sound keeps timer;
+  does = is.does;
+  ours = λ stream ring holds. rw keeps.1.0 (is.ours stream ring holds);
+  sides = (keeps.1.1 ∙ is.sides.0, keeps.4 ∙ is.sides.1);
+}
+
+pub nexts-none : (c : Config) (incoming outgoing : ℕ) (e m : Endpoint) (t u : Tcb)
+    → Passed c incoming outgoing e m t u → Rests m u → Nexts c incoming outgoing e m none t u
+nexts-none c incoming outgoing e m t u is rests = record {
+  sound = is.sound; does = is.does; ours = is.ours; theirs = is.sides.0; fits = grind; what = rests
 }

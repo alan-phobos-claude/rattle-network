@@ -51,6 +51,7 @@ pub record Carries (s : Send) (ring : List ℕ) (offset count : ℕ) (bytes : Li
 
 pub record Advances (old new : Send) (count : ℕ) : Type 0 where
   pub sent : new.sent ≡ old.sent + count
+  pub len : new.len ≡ old.len
   pub sound : (size : ℕ) → Sound size old → Sound size new
   pub holds : (stream : ℕ → ℕ) (una : ℕ) (ring : List ℕ) → Holds stream una old ring → Holds stream una new ring
 
