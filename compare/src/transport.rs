@@ -90,10 +90,18 @@ unsafe extern "C" fn smoltcp_udp_emit(
 ) {
     let [source, destination] = addresses(is_v6, unsafe { &*pair });
     let (f, payload) = unsafe { (&*fields, from_raw_parts(start, len)) };
-    let mut buffer = [0; 2048];
+    // Keep benchmark packets on the stack. Corpus datagrams can be larger.
+    let mut small = [0; 2048];
+    let mut large;
+    let buffer = if 8 + len <= small.len() {
+        &mut small[..8 + len]
+    } else {
+        large = vec![0; 8 + len];
+        &mut large[..]
+    };
     let repr = UdpRepr { src_port: f[0] as u16, dst_port: f[1] as u16 };
     repr.emit(
-        &mut UdpPacket::new_unchecked(&mut buffer[..8 + len]), &source, &destination, len,
+        &mut UdpPacket::new_unchecked(&mut *buffer), &source, &destination, len,
         |to| to.copy_from_slice(payload), &ChecksumCapabilities::default(),
     );
     unsafe { (*header).copy_from_slice(&buffer[..8]) };
@@ -242,13 +250,25 @@ fn test_udp(ours: &Stack) {
     println!("UDP: {counts:?}");
     assert!(counts.only_ours > 0 && counts.only_smoltcp > 0);
 
-    // A checksum that comes out as 0 has to be sent as all ones.
     for is_v6 in [false, true] {
         let pair = random_pair(&mut random);
+
+        // A checksum that comes out as 0 has to be sent as all ones.
         let zeros = ours.udp_emit(is_v6, &pair, &[1, 2, 10], &[0, 0]);
         let header = ours.udp_emit(is_v6, &pair, &[1, 2, 10], &zeros[6..8]);
         assert_eq!(header[6..8], [0xff, 0xff]);
         assert_eq!(ours.udp_parse(is_v6, &pair, &[&header[..], &zeros[6..8]].concat()), Some([1, 2, 10]));
+
+        // Check the stack buffer boundary and the largest datagram that fits in each IP version.
+        for len in [2048, 2049, if is_v6 { 65535 } else { 65515 }] {
+            let payload = vec![0xa5; len - 8];
+            let fields = [1234, 5678, len as u32];
+            let header = ours.udp_emit(is_v6, &pair, &fields, &payload);
+            let datagram = [&header[..], &payload].concat();
+            let mut counts = Counts::default();
+            same_udp(ours, is_v6, &pair, &datagram, &mut counts);
+            assert_eq!(counts.both_read, 1);
+        }
     }
 }
 
