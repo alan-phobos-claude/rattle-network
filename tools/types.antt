@@ -1,13 +1,13 @@
 -- SPDX-License-Identifier: MIT
 
 -- A stand-in for the types that Rattle's compiler generates from wire/src, for check-specs.sh.
--- Its fields have to be those of the structs there, in the same order.
+-- Its fields have to be those of the structs there, in the same order. A type is named by its module too.
 
 from Prim.Native.Nat use ℕ
 from std.Bool use Bool
 
 -- ipv4.rt
-pub record Header : Type 0 where
+pub record ipv4-Header : Type 0 where
   pub header_len : ℕ
   pub traffic_class : ℕ
   pub total_len : ℕ

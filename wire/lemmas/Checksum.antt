@@ -8,8 +8,10 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use little_endian
 from Rattle.wire.specs.Checksum use checksum, ones_add, ones_sum
-from native.List use length
+from native.List use get_elem?, length
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- Every element is a byte.
@@ -239,3 +241,30 @@ pub word-step : (total w : ℕ) (rest : List ℕ) → w < 18446744073709551616
 word-step total w rest h =
     ap (λ s. norm (total + s + little_sum rest)) (let e : w % 4294967296 + w / 4294967296 ≡ little_sum32 (little_endian 8 w) = omega in e)
     ∙ words-step total (little_endian 8 w) rest refl
+
+-- ---- The ends of the loops
+
+-- From what Rattle knows of any `&[u8]`.
+pub Bytes-each : (l : List ℕ) → ((i x : ℕ) → get_elem? l i ≡ some x → x < 256) → Bytes l
+Bytes-each [] _ = tt
+Bytes-each (x ∷ rest) h = (h 0 x refl, Bytes-each rest (λ i y at. h (suc i) y at))
+
+pub sums-none : (rest : List ℕ) → length rest < 2 → length rest ≢ 1 → (little_sum rest ≡ 0) × (word_sum rest ≡ 0)
+sums-none [] _ _ = (refl, refl)
+sums-none (x ∷ []) _ h = absurd (h refl)
+sums-none (x ∷ y ∷ rest) h _ = absurd (omega h)
+
+pub sums-last : (rest : List ℕ) (x : ℕ) → length rest ≡ 1 → get_elem? rest 0 ≡ some x
+    → (little_sum rest ≡ x) × (word_sum rest ≡ x * 256)
+sums-last [] x h _ = absurd (omega h)
+sums-last (y ∷ []) x _ at = let e : y ≡ x = grind_qf at in (e, ap (λ z. z * 256) e)
+sums-last (y ∷ z ∷ rest) x h _ = absurd (omega h)
+
+-- A byte adds at most 2 ^ 30 to the total.
+pub little_sum32-bound : (bytes : List ℕ) → Bytes bytes → little_sum32 bytes ≤ length bytes * 1073741824
+little_sum32-bound [] _ = omega
+little_sum32-bound (a ∷ []) h = omega h.0
+little_sum32-bound (a ∷ b ∷ []) h = omega (h.0, h.1.0)
+little_sum32-bound (a ∷ b ∷ c ∷ []) h = omega (h.0, h.1.0, h.1.1.0)
+little_sum32-bound (a ∷ b ∷ c ∷ d ∷ rest) h =
+    omega (h.0, h.1.0, h.1.1.0, h.1.1.1.0, little_sum32-bound rest h.1.1.1.1)

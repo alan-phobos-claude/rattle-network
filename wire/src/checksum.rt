@@ -7,12 +7,9 @@
 use core::simd::ToBytes;
 use core::simd::prelude::{SimdUint, u8x32, u64x4};
 
-ghost {
-    use Rattle.wire.specs.Checksum as spec;
-    use Rattle.wire.specs.Lemmas.Checksum as sums;
-    use Rattle.wire.specs.Lemmas.Lanes as lanes;
-    from Prim.Native.Nat use ◌^◌;
-};
+ghost { use Rattle.wire.specs.Checksum as spec };
+ghost { use Rattle.wire.specs.Lemmas.Checksum as sums };
+ghost { use Rattle.wire.specs.Lemmas.Lanes as lanes };
 
 /// The ones' complement sum of the bytes as big-endian 16-bit words.
 ///

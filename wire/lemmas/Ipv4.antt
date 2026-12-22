@@ -7,7 +7,7 @@ from Rattle.wire.specs.Checksum use ones_sum
 from Rattle.wire.specs.Ipv4 use
     Encodes, after_checksum, before_checksum, decode, encode, fields, flags, is_valid
 from Rattle.wire.specs.Lemmas.Checksum use filled-verifies
-from Rattle.wire.types use Header
+from Rattle.wire.types use ipv4-Header as Header
 from native.Bool use eqb, leb
 from native.List use length
 from std.Bool use Bool, cond, false, true, ◌&&◌
