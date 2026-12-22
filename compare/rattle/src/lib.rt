@@ -19,11 +19,6 @@ pub unsafe extern "C" fn rattle_sum(start: *const u8, len: usize) -> u16 {
     checksum::sum(unsafe { from_raw_parts(start, len) })
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rattle_plain_sum(start: *const u8, len: usize) -> u16 {
-    checksum::plain_sum(unsafe { from_raw_parts(start, len) })
-}
-
 /// Writes the header's fields in their order.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rattle_parse(start: *const u8, len: usize, fields: *mut [u32; 11]) -> bool {

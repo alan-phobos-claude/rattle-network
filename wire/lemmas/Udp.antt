@@ -5,7 +5,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.wire.specs.Checksum use checksum, ones_add, ones_sum
 from Rattle.wire.specs.Lemmas.Checksum use
-    Bytes, Bytes-append, filled-verifies, norm, norm-same, ones_sum-bound, ones_sum-norm, word_sum, word_sum-append
+    Bytes, Bytes-append, filled-verifies, norm, norm-bound, norm-same, ones_sum-norm, word_sum, word_sum-append
 from Rattle.wire.specs.Lemmas.Pseudo use InRange, pseudo_header-Bytes, pseudo_header-even, three-parts
 from Rattle.wire.specs.Pseudo use pseudo_header, segment_sum
 from Rattle.wire.specs.Udp use
@@ -23,6 +23,9 @@ pub record Fits (h : Header) : Type 0 where
   pub source_port : h.source_port < 65536
   pub destination_port : h.destination_port < 65536
   pub len : h.len < 65536
+
+ones_sum-bound : (bytes : List ℕ) → Bytes bytes → ones_sum bytes ≤ 65535
+ones_sum-bound bytes h = rw (ones_sum-norm bytes h) (norm-bound (word_sum bytes))
 
 sent-suc : (k : ℕ) → sent (suc k) ≡ suc k
 sent-suc k = grind

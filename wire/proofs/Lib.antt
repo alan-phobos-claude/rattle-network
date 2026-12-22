@@ -4,61 +4,37 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 pub mod Transport
 
-from Prim.Native.Nat use ◌+◌
-from RattleGenerated.Prelude use inl, inr
+from RattleGenerated.Prelude use inl, inr, ◌+◌, ◌<◌
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.wire.crate.needs use
-    checksum-add_words-returns-goal, checksum-plain_sum-returns-goal, checksum-sum-blocks-init-goal,
-    checksum-sum-blocks-preserved-goal, checksum-sum-returns-goal
+from Rattle.wire.crate.needs use checksum-sum-returns-goal
 from Rattle.wire.specs.Lemmas.Checksum use
-    Bytes-each, little_sum, norm, norm-bound, ones_sum-norm, ones_sum-swapped, sums-last, sums-none, word-step, word_sum
-from Rattle.wire.specs.Lemmas.Lanes use added, block-kept, reduced, total
-from native.List use replicate
+    Bytes-each, little_sum, norm, norm-bound, none-left, one-left, ones_sum-swapped, pair-left
 from std.Path use ap, ◌∙◌, ◌≡◌
+from native.List use length
 
-pub ruleset default_tactic = (auto, norm-bound, word-step, reduced)
-
-pub checksum-add_words-returns {𝓁} : checksum-add_words-returns-goal {𝓁}
-checksum-add_words-returns known =
-    rw (known.add-2.ensures.value, known.add.ensures.value, known.bitand-low.ensures.value,
-        known.shr-high.ensures.value, known.splat.ensures.value, known.splat-2.ensures.value,
-        ← known.from_slice.ensures.value)
-      (added known.args.totals known.from_le_bytes-words.result known.from_slice.result
-        known.ranges.totals-length known.from_le_bytes-words.range-length known.from_slice.range-length
-        known.from_le_bytes-words.range-lanes known.from_le_bytes-words.ensures.value known.requires.room)
-
-pub checksum-sum-blocks-init {𝓁} : checksum-sum-blocks-init-goal {𝓁}
-unfolding replicate
-checksum-sum-blocks-init known = rw (known.splat.ensures.value, known.splat-then-len.ensures.value) (ap norm omega, omega)
-
-pub checksum-sum-blocks-preserved {𝓁} : checksum-sum-blocks-preserved-goal {𝓁}
-checksum-sum-blocks-preserved known =
-    let kept = block-kept (total known.blocks.even) (total known.blocks.odd) _ _ known.blocks.rest.now
-      known.split_at-block.result.0.now known.split_at-first.result.0.now known.split_at-first.result.1.now
-      known.split_at-block.result.1.now
-      (omega (known.blocks-test.is, known.len-then-len.ensures.value))
-      (Bytes-each known.blocks.rest.now known.ranges-blocks.rest-items)
-      known.split_at-block.ensures.front known.split_at-block.ensures.rest
-      known.split_at-first.ensures.front known.split_at-first.ensures.rest
-      known.add_words-even.ensures.value known.add_words-odd.ensures.value in
-    (kept.0 ∙ known.blocks.invariant.0, omega (kept.1, known.blocks.invariant.1))
+pub ruleset default_tactic = (auto, norm-bound)
 
 pub checksum-sum-returns {𝓁} : checksum-sum-returns-goal {𝓁}
 checksum-sum-returns known =
-    let bytes = Bytes-each known.args.bytes.now known.ranges.bytes-items in
-    let left : norm known.after-if-len-eq1.total ≡ norm (little_sum known.args.bytes.now) =
-      elim known.after-if-len-eq1.branch [
-        | inl way ↦ grind (known.pairs.invariant.0, sums-last known.pairs.rest.now way.element-rest.value way.if-len-eq1.is way.element-rest.is)
-        | inr way ↦ grind (known.pairs.invariant.0, sums-none known.pairs.rest.now)
+    let words : norm (known.words.total + little_sum known.as_chunks-words.result.1.now)
+        ≡ norm (little_sum known.args.bytes.now) = grind (known.words.invariant.0, known.next.ensures.value, known.in-None.is) in
+    let after = known.after-match-split_first_chunk in
+    let pair : (norm (after.total + little_sum after.rest.now) ≡ norm (little_sum known.args.bytes.now))
+        × length after.rest.now < 2 =
+      elim after.branch [
+        | inl way ↦
+            let part = way.in-Some-split_first_chunk in
+            let gets = rw part.is at known.split_first_chunk.ensures.value in
+            let left = pair-left known.as_chunks-words.result.1.now part.field-0.0.now part.field-0.1.now
+              way.from_le_bytes-in-Some.result gets.0 known.as_chunks-words.ensures.sizes.1 gets.1.0 gets.1.1
+              way.from_le_bytes-in-Some.ensures.value.1 way.from_le_bytes-in-Some.range in
+            rw (way.rest-is, way.total-is, way.total.is) (ap norm (omega left.0) ∙ words, left.1)
+        | inr way ↦
+            rw (way.rest-is, way.total-is) (words, omega (rw way.in-None-split_first_chunk.is at known.split_first_chunk.ensures.value))
       ] in
-    grind (left, ones_sum-swapped known.args.bytes.now bytes)
-
-pub checksum-plain_sum-returns {𝓁} : checksum-plain_sum-returns-goal {𝓁}
-checksum-plain_sum-returns known =
-    let bytes = Bytes-each known.args.bytes.now known.ranges.bytes-items in
-    let left : norm known.after-if-len-eq1.total ≡ norm (word_sum known.args.bytes.now) =
+    let last : norm known.after-if-len-eq1.total ≡ norm (little_sum known.args.bytes.now) =
       elim known.after-if-len-eq1.branch [
-        | inl way ↦ grind (known.pairs.invariant.0, sums-last known.pairs.rest.now way.element-rest.value way.if-len-eq1.is way.element-rest.is)
-        | inr way ↦ grind (known.pairs.invariant.0, sums-none known.pairs.rest.now)
+        | inl way ↦ grind (pair.0, one-left after.rest.now way.element-rest.value way.if-len-eq1.is way.element-rest.is)
+        | inr way ↦ grind (pair, none-left after.rest.now)
       ] in
-    grind (left, ones_sum-norm known.args.bytes.now bytes)
+    grind (last, ones_sum-swapped known.args.bytes.now (Bytes-each known.args.bytes.now known.ranges.bytes-items))

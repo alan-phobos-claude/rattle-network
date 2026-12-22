@@ -59,8 +59,8 @@ fn rattle_function(name: &str) -> *mut c_void {
     found
 }
 
-/// Rattle's stack, its plain sum, and a function that does nothing.
-fn rattle() -> (Stack, Sum, Sum) {
+/// Rattle's stack, and a function that does nothing.
+fn rattle() -> (Stack, Sum) {
     let find = rattle_function;
     unsafe {
         let stack = Stack {
@@ -68,8 +68,7 @@ fn rattle() -> (Stack, Sum, Sum) {
             parse: transmute::<*mut c_void, Parse>(find("rattle_parse")),
             emit: transmute::<*mut c_void, Emit>(find("rattle_emit")),
         };
-        let [plain, nothing] = ["rattle_plain_sum", "rattle_nothing"].map(|name| transmute::<*mut c_void, Sum>(find(name)));
-        (stack, plain, nothing)
+        (stack, transmute::<*mut c_void, Sum>(find("rattle_nothing")))
     }
 }
 
@@ -139,10 +138,9 @@ fn by_definition(bytes: &[u8]) -> u16 {
     }) as u16
 }
 
-fn same_sums(ours: &Stack, plain: Sum, bytes: &[u8]) {
+fn same_sums(ours: &Stack, bytes: &[u8]) {
     let expected = by_definition(bytes);
     assert_eq!(ours.sum(bytes), expected, "sum of {bytes:x?}");
-    assert_eq!(Stack { sum: plain, ..*ours }.sum(bytes), expected, "plain_sum of {bytes:x?}");
 }
 
 /// Both read the packet the same or both refuse it. Gives whether they read it.
@@ -160,7 +158,7 @@ fn same_header(ours: &Stack, packet: &[u8]) -> bool {
 }
 
 fn test() {
-    let (ours, plain, _) = rattle();
+    let (ours, _) = rattle();
     let mut random = Random(0x1234_5678_9abc);
     let mut bytes = vec![0; 66_000];
     for round in 0..60 {
@@ -169,9 +167,9 @@ fn test() {
         }
         for len in 0..600 {
             let start = random.below(64);
-            same_sums(&ours, plain, &bytes[start..start + len]);
+            same_sums(&ours, &bytes[start..start + len]);
         }
-        same_sums(&ours, plain, &bytes[..60_000 + random.below(6000)]);
+        same_sums(&ours, &bytes[..60_000 + random.below(6000)]);
     }
 
     let (mut read, mut refused) = (0, 0);
@@ -202,7 +200,7 @@ fn test() {
             let frame = std::fs::read(file.unwrap().path()).unwrap();
             files += 1;
             for start in 0..frame.len() {
-                same_sums(&ours, plain, &frame[start..]);
+                same_sums(&ours, &frame[start..]);
                 read += same_header(&ours, &frame[start..]) as u32;
             }
         }
@@ -221,10 +219,10 @@ fn time(calls: usize, mut call: impl FnMut()) -> f64 {
 }
 
 fn bench() {
-    let (ours, plain, nothing) = rattle();
-    let [plain, nothing] = [plain, nothing].map(|sum| Stack { sum, ..ours });
+    let (ours, nothing) = rattle();
+    let nothing = Stack { sum: nothing, ..ours };
     let mut random = Random(99);
-    println!("{:24} {:>8} {:>8} {:>8}   ns a call", "", "ours", "plain", "smoltcp");
+    println!("{:24} {:>8} {:>8}   ns a call", "", "ours", "smoltcp");
     let empty = time(200_000, || { black_box(black_box(&nothing).sum(black_box(&[]))); });
     println!("{:24} {empty:8.1}   in each of ours, for entering Rattle from C", "an empty call");
     for len in [20, 64, 256, 576, 1460, 9000, 65535] {
@@ -232,7 +230,7 @@ fn bench() {
         let took = |stack: &Stack| time(10_000_000 / (len + 50), || {
             black_box(black_box(stack).sum(black_box(&bytes)));
         });
-        println!("{:24} {:8.1} {:8.1} {:8.1}", format!("checksum, {len} bytes"), took(&ours), took(&plain), took(&SMOLTCP));
+        println!("{:24} {:8.1} {:8.1}", format!("checksum, {len} bytes"), took(&ours), took(&SMOLTCP));
     }
 
     // The header of smoltcp's own `bench_emit_ipv4`.
@@ -241,9 +239,9 @@ fn bench() {
     assert_eq!(packet, SMOLTCP.emit(&fields));
     packet.resize(120, 0xa5);
     let took = |stack: &Stack| time(200_000, || { black_box(black_box(stack).parse(black_box(&packet))); });
-    println!("{:24} {:8.1} {:>8} {:8.1}", "IPv4 parse", took(&ours), "", took(&SMOLTCP));
+    println!("{:24} {:8.1} {:8.1}", "IPv4 parse", took(&ours), took(&SMOLTCP));
     let took = |stack: &Stack| time(200_000, || { black_box(black_box(stack).emit(black_box(&fields))); });
-    println!("{:24} {:8.1} {:>8} {:8.1}", "IPv4 emit", took(&ours), "", took(&SMOLTCP));
+    println!("{:24} {:8.1} {:8.1}", "IPv4 emit", took(&ours), took(&SMOLTCP));
 }
 
 fn main() {
