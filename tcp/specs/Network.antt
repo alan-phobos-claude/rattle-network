@@ -1,0 +1,135 @@
+-- SPDX-License-Identifier: MIT
+
+-- Two endpoints and a network that may lose, repeat, reorder and delay what they send.
+--
+-- A `World` is one endpoint, its two rings, and what a user and a network have seen of it: what was written and read, and
+-- all segments that it sent. It moves by the calls of endpoint.rt, and `Does` takes nothing but their contracts. What
+-- arrives has to be from `mail`, which is all that the other endpoint ever sent. So a segment may come at any time,
+-- many times or never, but not with other bytes: the checksum and the wire format are for that.
+--
+-- The one thing asked of the network is `IsRecent`: a segment with text or a SYN isn't 2 ^ 31 bytes or more away from
+-- what is expected. That is what RFC 9293, 3.4.3, wants the maximum segment lifetime for, and RFC 7323 PAWS.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from Rattle.tcp.specs.Endpoint use
+    Arrived, Begins, Ends, HeaderOf, IsConfig, IsSize, Nexts, Reads, Sound, Writes, text_at
+from Rattle.tcp.specs.Receive use Delivers
+from Rattle.tcp.specs.Send use Carries
+from Rattle.tcp.specs.State use Closes, Frees, Near, Tcb, closed
+from Rattle.tcp.types use
+    SynReceived, SynSent, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices,
+    endpoint-Segment as Segment
+from Rattle.wire.types use tcp-Header as Header
+from native.List use get_or, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- `at` is the position of its text, or of its SYN, in the sender's stream.
+pub record Packet : Type 0 where
+  pub header : Header
+  pub text : List ℕ
+  pub at : ℕ
+
+pub record World : Type 0 where
+  pub endpoint : Endpoint
+  pub outgoing : List ℕ
+  pub incoming : List ℕ
+  pub tcb : Tcb
+  pub written : List ℕ
+  pub sent : List Packet
+  pub got : List ℕ
+
+pub data IsIn (p : Packet) : List Packet → Type 0 where
+  here : {ps : List Packet} → IsIn p (p ∷ ps)
+  there : {q : Packet} {ps : List Packet} → IsIn p ps → IsIn p (q ∷ ps)
+
+-- Whether a segment has something for the other's stream.
+abbrev pub Matters : Packet → Type 0
+Matters p = (0 < length p.text) ⊎ (p.header.syn ≡ true)
+
+abbrev pub IsRecent : Tcb → Packet → Type 0
+IsRecent t p = Matters p → (t.rcv ≤ p.at + 2147483648) × (p.at < t.rcv + 2147483648)
+
+pub data Does (c : Config) (incoming outgoing : ℕ) (mail : List Packet) (w w' : World) : Type 0 where
+  hears : (p : Packet) (now seq ack : ℕ) (n : Notices) (e' : Endpoint) (ring' : List ℕ) (t' : Tcb)
+    → IsIn p mail → IsRecent w.tcb p
+    → Near w.tcb.rcv p.header.sequence seq → Near w.tcb.una p.header.acknowledgment ack
+    → Arrived c now incoming outgoing w.endpoint e' w.incoming ring' p.header p.text n w.tcb seq ack t'
+    → w' ≡ record {
+        endpoint = e'; outgoing = w.outgoing; incoming = ring'; tcb = t'; written = w.written; sent = w.sent; got = w.got;
+      }
+    → Does c incoming outgoing mail w w'
+  -- `next`, whose text comes from the ring.
+  sends : (s : Segment) (h : Header) (text : List ℕ) (source_port destination_port : ℕ) (e' : Endpoint) (t' : Tcb)
+    → Nexts c incoming outgoing w.endpoint e' (some s) w.tcb t' → e'.send.len ≡ w.endpoint.send.len
+    → HeaderOf s source_port destination_port h → Carries e'.send w.outgoing s.offset s.count text
+    → w' ≡ record {
+        endpoint = e'; outgoing = w.outgoing; incoming = w.incoming; tcb = t'; written = w.written;
+        sent = record { header = h; text = text; at = cond s.control.syn t'.iss (text_at t' + s.offset) } ∷ w.sent;
+        got = w.got;
+      }
+    → Does c incoming outgoing mail w w'
+  rests : (e' : Endpoint) (t' : Tcb)
+    → Nexts c incoming outgoing w.endpoint e' none w.tcb t' → e'.send.len ≡ w.endpoint.send.len
+    → w' ≡ record {
+        endpoint = e'; outgoing = w.outgoing; incoming = w.incoming; tcb = t'; written = w.written; sent = w.sent; got = w.got;
+      }
+    → Does c incoming outgoing mail w w'
+  writes : (text : List ℕ) (count : ℕ) (e' : Endpoint) (ring' : List ℕ)
+    → Writes w.endpoint e' w.outgoing ring' text count
+    → w' ≡ record {
+        endpoint = e'; outgoing = ring'; incoming = w.incoming; tcb = w.tcb; written = w.written ++ take count text;
+        sent = w.sent; got = w.got;
+      }
+    → Does c incoming outgoing mail w w'
+  reads : (out out' : List ℕ) (count : ℕ) (e' : Endpoint) (t' : Tcb)
+    → Reads incoming w.endpoint e' count → Sound c incoming outgoing e' t' → Frees count w.tcb t'
+    → Delivers w.endpoint.receive e'.receive w.incoming out out' count
+    → w' ≡ record {
+        endpoint = e'; outgoing = w.outgoing; incoming = w.incoming; tcb = t'; written = w.written; sent = w.sent;
+        got = w.got ++ take count out';
+      }
+    → Does c incoming outgoing mail w w'
+  closes : (e' : Endpoint) (t' : Tcb) → Ends w.endpoint e' Closes → Sound c incoming outgoing e' t' → Closes w.tcb t'
+    → w' ≡ record {
+        endpoint = e'; outgoing = w.outgoing; incoming = w.incoming; tcb = t'; written = w.written; sent = w.sent; got = w.got;
+      }
+    → Does c incoming outgoing mail w w'
+  aborts : (e' : Endpoint) (t' : Tcb)
+    → Ends w.endpoint e' (λ old new. new ≡ closed old) → Sound c incoming outgoing e' t' → t' ≡ closed w.tcb
+    → w' ≡ record {
+        endpoint = e'; outgoing = w.outgoing; incoming = w.incoming; tcb = t'; written = w.written; sent = w.sent; got = w.got;
+      }
+    → Does c incoming outgoing mail w w'
+
+-- Any number of calls.
+pub data Runs (c : Config) (incoming outgoing : ℕ) (mail : List Packet) (w : World) : World → Type 0 where
+  stays : Runs c incoming outgoing mail w w
+  moves : {v w' : World} → Runs c incoming outgoing mail w v → Does c incoming outgoing mail v w' → Runs c incoming outgoing mail w w'
+
+-- A new endpoint, from `connect`, or from `accept` for one of the other's SYNs.
+pub record IsNew (c : Config) (incoming outgoing : ℕ) (mail : List Packet) (w : World) : Type 0 where
+  pub config : IsConfig c
+  pub sizes : IsSize outgoing × (length w.outgoing ≡ outgoing) × (length w.incoming ≡ incoming)
+  pub begins : Begins c incoming w.endpoint w.tcb
+  pub origin : (w.tcb.state ≡ SynSent) ⊎ ((p : Packet) × IsIn p mail × (p.header.syn ≡ true) × (w.tcb.state ≢ SynSent)
+    × (w.tcb.rcv ≡ p.at + 1))
+  pub silent : (w.written ≡ []) × (w.sent ≡ []) × (w.got ≡ [])
+
+abbrev pub IsPrefix : List ℕ → List ℕ → Type 0
+IsPrefix got written = (length got ≤ length written) × ((i : ℕ) → i < length got → get_or got i 0 ≡ get_or written i 0)
+
+-- What one end reads is a prefix of what the other wrote, whatever the network did.
+pub record Delivered (a b : World) : Type 0 where
+  pub there : IsPrefix b.got a.written
+  pub back : IsPrefix a.got b.written
+
+abbrev pub Correct : Type 0
+Correct =
+    (c d : Config) (incoming outgoing incoming' outgoing' : ℕ) (a a' b b' : World)
+    → IsNew c incoming outgoing b'.sent a → Runs c incoming outgoing b'.sent a a'
+    → IsNew d incoming' outgoing' a'.sent b → Runs d incoming' outgoing' a'.sent b b'
+    → Delivered a' b'

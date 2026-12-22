@@ -1,0 +1,526 @@
+-- SPDX-License-Identifier: MIT
+
+-- Two endpoints deliver what was written, by the contracts of endpoint.rt alone.
+--
+-- The proof is for any stream that goes on from what was written. If more had been read than that, two streams that
+-- differ there would both have it.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from Rattle.tcp.specs.Endpoint use
+    Advances, Agrees, Arrived, Begins, Ends, Follows, HeaderOf, IsSize, Nexts, Reads, Sending, Sound, Speaks, Tells, Writes, drops,
+    gives_up, has_ended, is_following, opens, resets, same, says, sends, steps, text_at, waited
+from Rattle.tcp.specs.Lemmas.Endpoint use decide-state, moved, text-after, texts
+from Rattle.tcp.specs.Network use
+    Correct, Delivered, Does, IsIn, IsNew, IsPrefix, IsRecent, Matters, Packet, Runs, World, aborts, closes, hears, here, moves, reads, rests,
+    stays, there, writes
+from Rattle.tcp.specs.Network use sends as sends_packet
+from Rattle.tcp.specs.Receive use Delivers
+from Rattle.tcp.specs.Send use Carries, Holds as HoldsSent
+from Rattle.tcp.specs.State use
+    Closes, Frees, Near, Step, Tcb, Valid, closed, one, segment,
+    closed-refuses, sent-wrong_ack, sent-reset, sent-reset_without_ack, sent-malformed, sent-synchronized, sent-other, not_acceptable,
+    exact_reset, inexact_reset, exact_malformed, inexact_malformed, unexpected_syn, no_ack, received-wrong_ack, wrong_ack, finished, proceeds
+from Rattle.tcp.specs.State use Segment as Arrival
+from Rattle.tcp.types use
+    CloseWait, Closed, Closing, Established, FinWait1, FinWait2, LastAck, SynReceived, SynSent, TimeWait,
+    endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment,
+    state-Outcome as Outcome, state-State as State
+from Rattle.wire.types use tcp-Header as Header
+from native.Bool use eqb, ltb
+from native.List use elements, get_or, length, lengths, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A stream that has what was written behind the SYN.
+abbrev pub Extends : (iss : ℕ) (written : List ℕ) (stream : ℕ → ℕ) → Type 0
+Extends iss written stream = (i : ℕ) → i < length written → stream (iss + 1 + i) ≡ get_or written i 0
+
+pub extends-less : (iss : ℕ) (written more : List ℕ) (stream : ℕ → ℕ) → Extends iss (written ++ more) stream → Extends iss written stream
+extends-less iss written more stream is i low =
+  is i (grind only (lengths, low)) ∙ grind only (elements, low)
+
+-- ---- What a segment is to the other side
+
+pub record IsHonest (iss : ℕ) (written : List ℕ) (p : Packet) : Type 0 where
+  pub number : Matters p → p.at % 4294967296 ≡ p.header.sequence
+  pub text : (stream : ℕ → ℕ) → Extends iss written stream → Agrees stream p.at p.text
+  pub syn : p.header.syn ≡ true → (p.at ≡ iss) × (length p.text ≡ 0)
+
+pub record Speaker (c : Config) (incoming outgoing iss : ℕ) (w : World) : Type 0 where
+  pub sound : Sound c incoming outgoing w.endpoint w.tcb
+  pub size : length w.outgoing ≡ outgoing
+  pub start : w.tcb.iss ≡ iss
+  pub last : text_at w.tcb + w.endpoint.send.len ≡ iss + 1 + length w.written
+  pub ours : (stream : ℕ → ℕ) → Extends iss w.written stream → Speaks stream w.endpoint w.outgoing w.tcb
+  pub honest : (p : Packet) → IsIn p w.sent → IsHonest iss w.written p
+
+advances-text : {c : Config} {now len seq ack : ℕ} {e e' : Endpoint} {h : Header} {n : Notices} (t t' : Tcb) → Valid t
+    → Advances c now e e' t h len seq ack t' n → (text_at t + n.acked ≡ text_at t') × (t'.iss ≡ t.iss)
+advances-text t t' valid (drops old same_t is) = grind only (same_t, is)
+advances-text t t' valid (steps u out filled current step fills is answers) =
+  let does = texts t _ u out valid step in
+  grind only (does, fills, ap (λ n. n.acked) is)
+
+sending-text : (t t' : Tcb) → Valid t → Sending t t' → (text_at t' ≡ text_at t) × (t'.iss ≡ t.iss)
+sending-text t t' valid (same is) = rw is (refl, refl)
+sending-text t t' valid (sends count fin may does) =
+  elim (decide (count + one fin)) [
+    | inl none_new ↦ grind only (none_new, does, may, valid.starts, valid.sent, valid.suits)
+    | inr busy ↦ let is = text-after count fin t t' valid may.0 does busy in grind only (is, does)
+  ]
+  where
+    decide : (n : ℕ) → (n ≡ 0) ⊎ (0 < n)
+    decide zero = inl refl
+    decide (suc n) = inr omega
+sending-text t t' valid (gives_up is) = rw is (refl, refl)
+sending-text t t' valid (waited state is) = rw is (refl, refl)
+
+packet : (e e' : Endpoint) (t : Tcb) (s : Segment) (h : Header) (text : List ℕ) (ring : List ℕ) (source_port destination_port iss : ℕ) (written : List ℕ)
+    → Tells e e' t s → HeaderOf s source_port destination_port h → Carries e'.send ring s.offset s.count text → t.iss ≡ iss
+    → ((stream : ℕ → ℕ) → Extends iss written stream → Speaks stream e' ring t)
+    → IsHonest iss written (record { header = h; text = text; at = cond s.control.syn t.iss (text_at t + s.offset) })
+packet e e' t s h text ring source_port destination_port iss written tells is carries start ours = record {
+    number = number tells;
+    text = agrees tells;
+    syn = syn tells;
+  }
+  where
+    number : Tells e e' t s → (0 < length text) ⊎ (h.syn ≡ true) → cond s.control.syn t.iss (text_at t + s.offset) % 4294967296 ≡ h.sequence
+    number (resets reset) matters = absurd (grind only (matters, reset.empty, reset.control, is.flags, carries.size))
+    number (opens open_) matters = grind only (open_.syn, open_.sequence, is.numbers)
+    number (says say) matters = grind only (matters, say.plain, say.sequence, is.numbers, is.flags, carries.size)
+    agrees : Tells e e' t s → (stream : ℕ → ℕ) → Extends iss written stream → Agrees stream (cond s.control.syn t.iss (text_at t + s.offset)) text
+    agrees (resets reset) stream extends i low = absurd (omega (low, carries.size, reset.empty.0))
+    agrees (opens open_) stream extends i low = absurd (omega (low, carries.size, open_.syn.3))
+    agrees (says say) stream extends i low =
+      rw say.plain.0 (carries.same stream (text_at t) (ours stream extends) i (omega (low, carries.size)))
+    syn : Tells e e' t s → h.syn ≡ true → (cond s.control.syn t.iss (text_at t + s.offset) ≡ iss) × (length text ≡ 0)
+    syn (resets reset) is_syn = absurd (grind only (is_syn, reset.control, is.flags))
+    syn (opens open_) is_syn = grind only (open_.syn, start, carries.size)
+    syn (says say) is_syn = absurd (grind only (is_syn, say.plain, is.flags))
+
+honest-more : (iss : ℕ) (written more : List ℕ) (p : Packet) → IsHonest iss written p → IsHonest iss (written ++ more) p
+honest-more iss written more p is = record {
+  number = is.number;
+  text = λ stream extends. is.text stream (extends-less iss written more stream extends);
+  syn = is.syn;
+}
+
+pub speaks : (c : Config) (incoming outgoing iss : ℕ) (mail : List Packet) (w w' : World) → Speaker c incoming outgoing iss w
+    → Does c incoming outgoing mail w w' → Speaker c incoming outgoing iss w'
+speaks c incoming outgoing iss mail w w' was (hears p now seq ack n e' ring' t' p-in recent near_seq near_ack arrived is) =
+  let moves_ = advances-text w.tcb t' was.sound.is.valid arrived.does in
+  rw is (record {
+    sound = arrived.sound;
+    size = was.size;
+    start = moves_.1 ∙ was.start;
+    last = grind only (moves_.0, arrived.acked, was.last);
+    ours = λ stream extends. arrived.ours stream w.outgoing was.size (was.ours stream extends);
+    honest = was.honest;
+  })
+speaks c incoming outgoing iss mail w w' was (sends_packet s h text source_port destination_port e' t' nexts len header carries is) =
+  let moves_ = sending-text w.tcb t' was.sound.is.valid nexts.does in
+  let ours : (stream : ℕ → ℕ) → Extends iss w.written stream → Speaks stream e' w.outgoing t' =
+    λ stream extends. nexts.ours stream w.outgoing (was.ours stream extends) in
+  let new = packet w.endpoint e' t' s h text w.outgoing source_port destination_port iss w.written nexts.what header carries
+    (moves_.1 ∙ was.start) ours in
+  rw is (record {
+    sound = nexts.sound;
+    size = was.size;
+    start = moves_.1 ∙ was.start;
+    last = grind only (moves_.0, len, was.last);
+    ours = ours;
+    honest = λ p p-in. all p new p-in;
+  })
+  where
+    all : (p : Packet) {q : Packet} → IsHonest iss w.written q → IsIn p (q ∷ w.sent) → IsHonest iss w.written p
+    all p new here = new
+    all p new (there p-in) = was.honest p p-in
+speaks c incoming outgoing iss mail w w' was (rests e' t' nexts len is) =
+  let moves_ = sending-text w.tcb t' was.sound.is.valid nexts.does in
+  rw is (record {
+    sound = nexts.sound;
+    size = was.size;
+    start = moves_.1 ∙ was.start;
+    last = grind only (moves_.0, len, was.last);
+    ours = λ stream extends. nexts.ours stream w.outgoing (was.ours stream extends);
+    honest = was.honest;
+  })
+speaks c incoming outgoing iss mail w w' was (writes text count e' ring' does is) =
+  let few : count ≤ length text = grind only (does.all) in
+  let len : length (w.written ++ take count text) ≡ length w.written + count = grind only (lengths, few) in
+  rw is (record {
+    sound = subst (λ n. Sound c incoming n e' w.tcb) was.size (does.sound c incoming w.tcb (rw was.size was.sound));
+    size = does.size ∙ was.size;
+    start = was.start;
+    last = grind only (does.len, was.last, len);
+    ours = λ stream extends. does.ours stream w.tcb (was.ours stream (extends-less iss w.written (take count text) stream extends))
+      (λ i low.
+        let place : text_at w.tcb + w.endpoint.send.len + i ≡ iss + 1 + (length w.written + i) = omega (was.last) in
+        let there_ : get_or (w.written ++ take count text) (length w.written + i) 0 ≡ get_or text i 0 = grind only (elements, lengths, low, few) in
+        rw place (sym (extends (length w.written + i) (omega (len, low)) ∙ there_)));
+    honest = λ p p-in. honest-more iss w.written (take count text) p (was.honest p p-in);
+  })
+speaks c incoming outgoing iss mail w w' was (reads out out' count e' t' does sound frees delivers is) =
+  rw is (record {
+    sound = sound;
+    size = was.size;
+    start = grind only (frees, was.start);
+    last = grind only (frees, does.ours, was.last);
+    ours = λ stream extends. let at : text_at w.tcb ≡ text_at t' = grind only (frees) in
+      subst (λ at. HoldsSent stream at e'.send w.outgoing) at (rw does.ours (was.ours stream extends));
+    honest = was.honest;
+  })
+speaks c incoming outgoing iss mail w w' was (closes e' t' does sound ends is) =
+  rw is (record {
+    sound = sound;
+    size = was.size;
+    start = grind only (ends, was.start);
+    last = grind only (ends, does.buffers, was.last);
+    ours = λ stream extends. let at : text_at w.tcb ≡ text_at t' = grind only (ends) in
+      subst (λ at. HoldsSent stream at e'.send w.outgoing) at (rw does.buffers.0 (was.ours stream extends));
+    honest = was.honest;
+  })
+speaks c incoming outgoing iss mail w w' was (aborts e' t' does sound ends is) =
+  rw is (record {
+    sound = sound;
+    size = was.size;
+    start = grind only (ends, was.start);
+    last = grind only (ends, does.buffers, was.last);
+    ours = λ stream extends. let at : text_at w.tcb ≡ text_at t' = grind only (ends) in
+      subst (λ at. HoldsSent stream at e'.send w.outgoing) at (rw does.buffers.0 (was.ours stream extends));
+    honest = was.honest;
+  })
+
+pub speaks-first : (c : Config) (incoming outgoing : ℕ) (mail : List Packet) (w : World) → IsNew c incoming outgoing mail w
+    → Speaker c incoming outgoing w.tcb.iss w
+speaks-first c incoming outgoing mail w new = record {
+  sound = new.begins.sound outgoing new.sizes.0;
+  size = new.sizes.1;
+  start = refl;
+  last = grind only (new.begins.iss, new.begins.empty, new.silent, lengths);
+  ours = λ stream _. new.begins.ours stream w.outgoing;
+  honest = λ p p-in. none-in (rw new.silent.1 at p-in);
+}
+  where
+    none-in : {p : Packet} {P : Type 0} → IsIn p [] → P
+    none-in p-in = elim p-in [ ]
+
+-- ---- What the other side makes of it
+
+-- Before a SYN, or closed without one, there is nothing. Then `got` is what the stream begins with.
+pub record Unheard (w : World) : Type 0 where
+  pub state : (w.tcb.state ≡ SynSent) ⊎ (w.tcb.state ≡ Closed)
+  pub empty : w.endpoint.receive.len ≡ 0
+  pub none_yet : w.got ≡ []
+
+pub record Hears (iss : ℕ) (stream : ℕ → ℕ) (w : World) : Type 0 where
+  pub follows : Follows stream (iss + 1 + length w.got) w.endpoint w.incoming w.tcb
+  pub got : (i : ℕ) → i < length w.got → get_or w.got i 0 ≡ stream (iss + 1 + i)
+
+pub record Listener (incoming iss : ℕ) (written : List ℕ) (w : World) : Type 0 where
+  pub size : length w.incoming ≡ incoming
+  pub hears : Unheard w ⊎ ((w.tcb.state ≢ SynSent) × ((stream : ℕ → ℕ) → Extends iss written stream → Hears iss stream w))
+
+-- Only a SYN opens a connection.
+opens-syn : (t : Tcb) (g : Arrival) (u : Tcb) (out : Outcome) → Step t g u out → t.state ≡ SynSent → u.state ≢ SynSent → u.state ≢ Closed
+    → g.syn ≡ true
+opens-syn t g u out (closed-refuses state same_t is) new lives here_ = grind
+opens-syn t g u out (sent-wrong_ack state has wrong same_t is) new lives here_ = grind
+opens-syn t g u out (sent-reset state has right rst same_t is) new lives here_ = grind
+opens-syn t g u out (sent-reset_without_ack state has rst same_t is) new lives here_ = grind
+opens-syn t g u out (sent-malformed state right rst is_syn bad same_t is) new lives here_ = grind
+opens-syn t g u out (sent-synchronized options state right rst is_syn good does is) new lives here_ = is_syn
+opens-syn t g u out (sent-other state right rst no_syn same_t is) new lives here_ = grind
+opens-syn t g u out (not_acceptable sync out_of same_t is) new lives here_ = grind
+opens-syn t g u out (exact_reset sync ok rst next same_t is) new lives here_ = grind
+opens-syn t g u out (inexact_reset sync ok rst next same_t is) new lives here_ = grind
+opens-syn t g u out (exact_malformed passes bad next same_t is) new lives here_ = grind
+opens-syn t g u out (inexact_malformed passes bad next same_t is) new lives here_ = grind
+opens-syn t g u out (unexpected_syn passes good is_syn same_t is) new lives here_ = is_syn
+opens-syn t g u out (no_ack passes no_flag same_t is) new lives here_ = grind
+opens-syn t g u out (received-wrong_ack passes has state wrong same_t is) new lives here_ = grind
+opens-syn t g u out (wrong_ack passes has state wrong same_t is) new lives here_ = grind
+opens-syn t g u out (finished passes has state ok ends does is) new lives here_ = grind
+opens-syn t g u out (proceeds passes has right ok u' lives' does receives ignores told) new lives here_ = grind
+
+advances-syn : {c : Config} {now len seq ack : ℕ} {e e' : Endpoint} {h : Header} {n : Notices} (t t' : Tcb)
+    → Advances c now e e' t h len seq ack t' n → t.state ≡ SynSent → t'.state ≢ SynSent → t'.state ≢ Closed → h.syn ≡ true
+advances-syn t t' (drops old same_t is) new lives here_ = absurd (grind only (same_t, new, lives))
+advances-syn t t' (steps u out filled current step fills is answers) new lives here_ =
+  opens-syn t _ u out step new (grind only (fills, lives)) (grind only (fills, here_))
+
+advances-old : {c : Config} {now len seq ack : ℕ} {e e' : Endpoint} {h : Header} {n : Notices} (t t' : Tcb) → Valid t
+    → Advances c now e e' t h len seq ack t' n → t.state ≢ SynSent → t'.state ≢ SynSent
+advances-old t t' valid (drops old_ same_t is) old = rw same_t old
+advances-old t t' valid (steps u out filled current step fills is answers) old =
+  let does = moved t _ u out (valid, old) step in
+  grind only (does.stays, fills)
+
+
+-- Numbers of positions that are close are the same only if the positions are.
+one-position : (rcv at seq n : ℕ) → rcv ≤ at + 2147483648 → at < rcv + 2147483648 → at % 4294967296 ≡ n → Near rcv n seq → seq ≡ at
+one-position rcv at seq n below above number near_ = omega (below, above, number, near_)
+
+agrees-at : (iss : ℕ) (written : List ℕ) (t : Tcb) (p : Packet) (seq : ℕ) → IsHonest iss written p → IsRecent t p
+    → Near t.rcv p.header.sequence seq → (stream : ℕ → ℕ) → Extends iss written stream → Agrees stream seq p.text
+agrees-at iss written t p seq honest recent near_ stream extends i low =
+  let matters : Matters p = inl (omega low) in
+  let near_at = recent matters in
+  let is : seq ≡ p.at = one-position t.rcv p.at seq p.header.sequence near_at.0 near_at.1 (honest.number matters) near_ in
+  rw is (honest.text stream extends i low)
+
+-- Reading, closing and sending only change the window and the state.
+follows-same : (stream : ℕ → ℕ) (read : ℕ) (e e' : Endpoint) (ring : List ℕ) (t t' : Tcb) → e'.receive ≡ e.receive
+    → (is_following t'.state ≡ true → (is_following t.state ≡ true) × (has_ended t'.state ≡ has_ended t.state) × (t'.rcv ≡ t.rcv))
+    → Follows stream read e ring t → Follows stream read e' ring t'
+follows-same stream read e e' ring t t' same_r state follows = record {
+  holds = rw same_r follows.holds;
+  next = λ is. grind only (state is, follows.next, same_r);
+}
+
+-- The same for a whole call that leaves the receive buffer alone.
+keeps-hearing : (incoming iss : ℕ) (written : List ℕ) (w w' : World) → Listener incoming iss written w
+    → w'.endpoint.receive ≡ w.endpoint.receive → w'.incoming ≡ w.incoming → w'.got ≡ w.got
+    → (w'.tcb.state ≡ SynSent → w.tcb.state ≡ SynSent) → (w.tcb.state ≡ Closed → w'.tcb.state ≡ Closed)
+    → (w.tcb.state ≡ SynSent → (w'.tcb.state ≡ SynSent) ⊎ (w'.tcb.state ≡ Closed))
+    → (is_following w'.tcb.state ≡ true
+      → (is_following w.tcb.state ≡ true) × (has_ended w'.tcb.state ≡ has_ended w.tcb.state) × (w'.tcb.rcv ≡ w.tcb.rcv))
+    → Listener incoming iss written w'
+keeps-hearing incoming iss written w w' was same_r same_ring same_got back over first state = record {
+  size = rw same_ring was.size;
+  hears = elim was.hears [
+    | inl none_ ↦ inl (record {
+        state = elim none_.state [ | inl new ↦ first new | inr ended ↦ inr (over ended) ];
+        empty = rw same_r none_.empty;
+        none_yet = same_got ∙ none_.none_yet;
+      })
+    | inr some_ ↦ inr (λ new. some_.0 (back new), λ stream extends.
+        let is = some_.1 stream extends in
+        record {
+          follows = rw (same_ring, same_got) (follows-same stream _ w.endpoint w'.endpoint w.incoming w.tcb w'.tcb same_r state is.follows);
+          got = rw same_got is.got;
+        })
+  ];
+}
+
+sending-state : (t t' : Tcb) → Sending t t'
+    → (t'.state ≡ SynSent → t.state ≡ SynSent) × (t.state ≡ Closed → t'.state ≡ Closed)
+      × (t.state ≡ SynSent → (t'.state ≡ SynSent) ⊎ (t'.state ≡ Closed))
+      × (is_following t'.state ≡ true → (is_following t.state ≡ true) × (has_ended t'.state ≡ has_ended t.state) × (t'.rcv ≡ t.rcv))
+sending-state t t' (same is) = rw is (λ x. x, λ x. x, inl, λ x. (x, refl, refl))
+sending-state t t' (sends count fin may does) = (grind only (does), grind only (does), λ new. inl (grind only (does, new)), grind only (does))
+sending-state t t' (gives_up is) = rw is (grind, λ _. refl, λ _. inr refl, grind)
+sending-state t t' (waited state is) = rw is (grind, λ _. refl, λ _. inr refl, grind)
+
+closing-state : (t t' : Tcb) → Closes t t'
+    → (t'.state ≡ SynSent → t.state ≡ SynSent) × (t.state ≡ Closed → t'.state ≡ Closed)
+      × (t.state ≡ SynSent → (t'.state ≡ SynSent) ⊎ (t'.state ≡ Closed))
+      × (is_following t'.state ≡ true → (is_following t.state ≡ true) × (has_ended t'.state ≡ has_ended t.state) × (t'.rcv ≡ t.rcv))
+closing-state t t' ends = by-state t.state refl
+  where
+    by-state : (s : State) → t.state ≡ s
+        → (t'.state ≡ SynSent → t.state ≡ SynSent) × (t.state ≡ Closed → t'.state ≡ Closed)
+          × (t.state ≡ SynSent → (t'.state ≡ SynSent) ⊎ (t'.state ≡ Closed))
+          × (is_following t'.state ≡ true → (is_following t.state ≡ true) × (has_ended t'.state ≡ has_ended t.state) × (t'.rcv ≡ t.rcv))
+    by-state SynSent is = grind only (ends, is)
+    by-state SynReceived is = grind only (ends, is)
+    by-state Established is = grind only (ends, is)
+    by-state FinWait1 is = grind only (ends, is)
+    by-state FinWait2 is = grind only (ends, is)
+    by-state CloseWait is = grind only (ends, is)
+    by-state Closing is = grind only (ends, is)
+    by-state LastAck is = grind only (ends, is)
+    by-state TimeWait is = grind only (ends, is)
+    by-state Closed is = grind only (ends, is)
+
+-- ---- One call of the side that listens. `mail` is what the other one sent.
+
+pub listens : (c : Config) (incoming outgoing mine iss : ℕ) (written : List ℕ) (mail : List Packet) (w w' : World)
+    → ((p : Packet) → IsIn p mail → IsHonest iss written p)
+    → Speaker c incoming outgoing mine w → Listener incoming iss written w → Does c incoming outgoing mail w w'
+    → Listener incoming iss written w'
+listens c incoming outgoing mine iss written mail w w' honest speaks_ was (hears p now seq ack n e' ring' t' p-in recent near_seq near_ack arrived is) =
+  rw is (record { size = arrived.size ∙ was.size; hears = elim was.hears [ | inl none_ ↦ first none_ | inr some_ ↦ later some_ ] })
+  where
+    after : World
+    after = record {
+      endpoint = e'; outgoing = w.outgoing; incoming = ring'; tcb = t'; written = w.written; sent = w.sent; got = w.got;
+    }
+    fresh : Unheard w → w.tcb.state ≡ SynSent
+        → (((t'.state ≡ SynSent) ⊎ (t'.state ≡ Closed)) ⊎ ((t'.state ≢ SynSent) × (t'.state ≢ Closed)))
+        → Unheard after ⊎ ((t'.state ≢ SynSent) × ((stream : ℕ → ℕ) → Extends iss written stream → Hears iss stream after))
+    fresh none_ new (inl state) = inl (record { state = state; empty = arrived.unheard new state; none_yet = none_.none_yet })
+    fresh none_ new (inr (lives, here_)) = inr (lives, λ stream extends.
+      let begins = arrived.begins new lives here_ in
+      let is_syn = advances-syn w.tcb t' arrived.does new lives here_ in
+      let near_at = recent (inr is_syn) in
+      let good = honest p p-in in
+      let at : seq ≡ p.at = one-position w.tcb.rcv p.at seq p.header.sequence near_at.0 near_at.1 (good.number (inr is_syn)) near_seq in
+      let read : t'.rcv ≡ iss + 1 + length w.got = grind only (begins.0, at, good.syn is_syn, none_.none_yet, lengths) in
+      record {
+        follows = subst (λ read. Follows stream read e' ring' t') read (begins.1 stream);
+        got = λ i low. absurd (grind only (low, none_.none_yet, lengths));
+      })
+    first : Unheard w → Unheard after ⊎ ((t'.state ≢ SynSent) × ((stream : ℕ → ℕ) → Extends iss written stream → Hears iss stream after))
+    first none_ = elim none_.state [
+      | inl new ↦ fresh none_ new (decide-state t'.state)
+      | inr ended ↦
+        let over = arrived.over ended in
+        inl (record {
+          state = inr over.0;
+          empty = grind only (arrived.readable (grind only (ended)), none_.empty, over.1);
+          none_yet = none_.none_yet;
+        })
+    ]
+    later : (w.tcb.state ≢ SynSent) × ((stream : ℕ → ℕ) → Extends iss written stream → Hears iss stream w)
+        → Unheard after ⊎ ((t'.state ≢ SynSent) × ((stream : ℕ → ℕ) → Extends iss written stream → Hears iss stream after))
+    later (old, some_) = inr (advances-old w.tcb t' speaks_.sound.is.valid arrived.does old, λ stream extends.
+      let is_ = some_ stream extends in
+      record {
+        follows = arrived.theirs old stream _ is_.follows (agrees-at iss written w.tcb p seq (honest p p-in) recent near_seq stream extends);
+        got = is_.got;
+      })
+listens c incoming outgoing mine iss written mail w w' honest speaks_ was (sends_packet s h text source_port destination_port e' t' nexts len header carries is) =
+  let state = sending-state w.tcb t' nexts.does in
+  rw is (keeps-hearing incoming iss written w _ was nexts.theirs refl refl state.0 state.1 state.2 state.3)
+listens c incoming outgoing mine iss written mail w w' honest speaks_ was (rests e' t' nexts len is) =
+  let state = sending-state w.tcb t' nexts.does in
+  rw is (keeps-hearing incoming iss written w _ was nexts.theirs refl refl state.0 state.1 state.2 state.3)
+listens c incoming outgoing mine iss written mail w w' honest speaks_ was (writes text count e' ring' does is) =
+  rw is (keeps-hearing incoming iss written w _ was does.theirs refl refl (λ x. x) (λ x. x) inl (λ x. (x, refl, refl)))
+listens c incoming outgoing mine iss written mail w w' honest speaks_ was (closes e' t' does sound ends is) =
+  let state = closing-state w.tcb t' ends in
+  rw is (keeps-hearing incoming iss written w _ was does.buffers.1 refl refl state.0 state.1 state.2 state.3)
+listens c incoming outgoing mine iss written mail w w' honest speaks_ was (aborts e' t' does sound ends is) =
+  let state = sending-state w.tcb t' (gives_up ends) in
+  rw is (keeps-hearing incoming iss written w _ was does.buffers.1 refl refl state.0 state.1 state.2 state.3)
+listens c incoming outgoing mine iss written mail w w' honest speaks_ was (reads out out' count e' t' does sound frees delivers is) =
+  let few : (count ≤ w.endpoint.receive.len) × (count ≤ length out') = grind only (delivers.all, delivers.size) in
+  let len : length (w.got ++ take count out') ≡ length w.got + count = grind only (lengths, few) in
+  rw is (record { size = was.size; hears = elim was.hears [
+    | inl none_ ↦
+      let none_new : count ≡ 0 = omega (few, none_.empty) in
+      inl (record {
+        state = grind only (none_.state, frees);
+        empty = grind only (delivers.consumed.len, none_.empty);
+        none_yet = rw (none_new, none_.none_yet) refl;
+      })
+    | inr some_ ↦ inr (grind only (some_.0, frees), λ stream extends.
+      let is_ = some_.1 stream extends in
+      let took = does.sound c outgoing w.tcb speaks_.sound in
+      let next = took.3 stream (iss + 1 + length w.got) w.incoming was.size is_.follows in
+      let read : iss + 1 + length w.got + count ≡ iss + 1 + length (w.got ++ take count out') = omega len in
+      let bytes = delivers.bytes stream (iss + 1 + length w.got) is_.follows.holds in
+      record {
+        follows = subst (λ read. Follows stream read e' w.incoming t') read (record {
+          holds = next.holds;
+          next = grind only (next.next, took.2, frees);
+        });
+        got = λ i low. elim (split i (length w.got)) [
+          | inl before ↦ grind only (elements, before, is_.got i before)
+          | inr behind ↦
+            let rest : (i - length w.got < count) × (iss + 1 + length w.got + (i - length w.got) ≡ iss + 1 + i) = omega (low, len, behind) in
+            grind only (elements, lengths, behind, few, rest, bytes (i - length w.got) rest.0)
+        ];
+      })
+  ] })
+  where
+    split : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
+    split i n = omega
+
+-- ---- Both together
+
+pub record Both (c : Config) (incoming outgoing mine iss : ℕ) (written : List ℕ) (w : World) : Type 0 where
+  pub speaker : Speaker c incoming outgoing mine w
+  pub listener : Listener incoming iss written w
+
+pub runs-speaker : (c : Config) (incoming outgoing mine : ℕ) (mail : List Packet) (w w' : World)
+    → Speaker c incoming outgoing mine w → Runs c incoming outgoing mail w w' → Speaker c incoming outgoing mine w'
+runs-speaker c incoming outgoing mine mail w w' was stays = was
+runs-speaker c incoming outgoing mine mail w w' was (moves {v} before does) =
+  speaks c incoming outgoing mine mail v w' (runs-speaker c incoming outgoing mine mail w v was before) does
+
+pub runs-both : (c : Config) (incoming outgoing mine iss : ℕ) (written : List ℕ) (mail : List Packet) (w w' : World)
+    → ((p : Packet) → IsIn p mail → IsHonest iss written p)
+    → Both c incoming outgoing mine iss written w → Runs c incoming outgoing mail w w' → Both c incoming outgoing mine iss written w'
+runs-both c incoming outgoing mine iss written mail w w' honest was stays = was
+runs-both c incoming outgoing mine iss written mail w w' honest was (moves {v} before does) =
+  let is = runs-both c incoming outgoing mine iss written mail w v honest was before in
+  record {
+    speaker = speaks c incoming outgoing mine mail v w' is.speaker does;
+    listener = listens c incoming outgoing mine iss written mail v w' honest is.speaker is.listener does;
+  }
+
+pub listens-first : (c : Config) (incoming outgoing iss : ℕ) (written : List ℕ) (mail : List Packet) (w : World)
+    → ((p : Packet) → IsIn p mail → IsHonest iss written p) → IsNew c incoming outgoing mail w → Listener incoming iss written w
+listens-first c incoming outgoing iss written mail w honest new = record {
+  size = new.sizes.2;
+  hears = elim new.origin [
+    | inl state ↦ inl (record {
+        state = inl state;
+        empty = (new.begins.sound outgoing new.sizes.0).early state;
+        none_yet = new.silent.2;
+      })
+    | inr (p, p-in, is_syn, old, rcv) ↦ inr (old, λ stream extends.
+      let read : w.tcb.rcv ≡ iss + 1 + length w.got = grind only (rcv, (honest p p-in).syn is_syn, new.silent, lengths) in
+      record {
+        follows = subst (λ read. Follows stream read w.endpoint w.incoming w.tcb) read (new.begins.theirs old stream w.incoming);
+        got = λ i low. absurd (grind only (low, new.silent, lengths));
+      })
+  ];
+}
+
+-- The stream that ends with `rest` for ever.
+abbrev pub goes_on : (iss : ℕ) (written : List ℕ) (rest : ℕ) → ℕ → ℕ
+goes_on iss written rest n = get_or written (n - (iss + 1)) rest
+
+any-rest : (xs : List ℕ) (i a b : ℕ) → i < length xs → get_or xs i a ≡ get_or xs i b
+any-rest [] i a b low = absurd (omega low)
+any-rest (x ∷ xs) zero a b low = refl
+any-rest (x ∷ xs) (suc i) a b low = any-rest xs i a b (omega low)
+
+none-behind : (xs : List ℕ) (i a : ℕ) → length xs ≤ i → get_or xs i a ≡ a
+none-behind [] i a high = refl
+none-behind (x ∷ xs) zero a high = absurd (omega high)
+none-behind (x ∷ xs) (suc i) a high = none-behind xs i a (omega high)
+
+pub prefix-of : (incoming iss : ℕ) (written : List ℕ) (w : World) → Listener incoming iss written w → IsPrefix w.got written
+prefix-of incoming iss written w is = elim is.hears [
+    | inl none_ ↦ rw none_.none_yet (omega, λ i low. absurd (omega low))
+    | inr some_ ↦
+      let extends : (rest : ℕ) → Extends iss written (goes_on iss written rest) = λ rest i low.
+        let at : iss + 1 + i - (iss + 1) ≡ i = omega in
+        ap (λ n. get_or written n rest) at ∙ any-rest written i rest 0 low in
+      let got : (rest i : ℕ) → i < length w.got → get_or w.got i 0 ≡ get_or written i rest = λ rest i low.
+        let at : iss + 1 + i - (iss + 1) ≡ i = omega in
+        (some_.1 (goes_on iss written rest) (extends rest)).got i low ∙ ap (λ n. get_or written n rest) at in
+      (elim (split (length written) (length w.got)) [
+          | inl beyond ↦ absurd (grind only (got 0 (length written) beyond, got 1 (length written) beyond,
+              none-behind written (length written) 0 omega, none-behind written (length written) 1 omega))
+          | inr fits ↦ fits
+        ], got 0)
+  ]
+  where
+    split : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
+    split i n = omega
+
+pub delivered : Correct
+delivered c d incoming outgoing incoming' outgoing' a a' b b' new-a runs-a new-b runs-b =
+  let a-speaks = runs-speaker c incoming outgoing a.tcb.iss b'.sent a a' (speaks-first c incoming outgoing b'.sent a new-a) runs-a in
+  let b-speaks = runs-speaker d incoming' outgoing' b.tcb.iss a'.sent b b' (speaks-first d incoming' outgoing' a'.sent b new-b) runs-b in
+  let b-hears = runs-both d incoming' outgoing' b.tcb.iss a.tcb.iss a'.written a'.sent b b' a-speaks.honest (record {
+      speaker = speaks-first d incoming' outgoing' a'.sent b new-b;
+      listener = listens-first d incoming' outgoing' a.tcb.iss a'.written a'.sent b a-speaks.honest new-b;
+    }) runs-b in
+  let a-hears = runs-both c incoming outgoing a.tcb.iss b.tcb.iss b'.written b'.sent a a' b-speaks.honest (record {
+      speaker = speaks-first c incoming outgoing b'.sent a new-a;
+      listener = listens-first c incoming outgoing b.tcb.iss b'.written b'.sent a b-speaks.honest new-a;
+    }) runs-a in
+  record {
+    there = prefix-of incoming' a.tcb.iss a'.written b' b-hears.listener;
+    back = prefix-of incoming b.tcb.iss b'.written a' a-hears.listener;
+  }

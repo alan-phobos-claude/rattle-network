@@ -432,6 +432,7 @@ may_write Closed = false
 pub record Writes (e e' : Endpoint) (ring ring' text : List ℕ) (count : ℕ) : Type 0 where
   pub all : count ≡ cond (may_write e.connection.state) (min (length text) (length ring - e.send.len)) 0
   pub size : length ring' ≡ length ring
+  pub len : e'.send.len ≡ e.send.len + count
   pub sound : (c : Config) (incoming : ℕ) (t : Tcb)
     → Sound c incoming (length ring) e t → Sound c incoming (length ring) e' t
   pub ours : (stream : ℕ → ℕ) (t : Tcb) → Speaks stream e ring t
@@ -463,6 +464,7 @@ pub record Begins (c : Config) (incoming : ℕ) (e : Endpoint) (t : Tcb) : Type 
   pub iss : (t.una ≡ t.iss) × (t.nxt ≡ t.iss + 1)
   -- `next` has the SYN.
   pub first : e.answer ≡ types.endpoint-Answer.Syn
+  pub empty : e.send.len ≡ 0
   -- Our stream starts behind the SYN, and the peer's behind its own.
   pub ours : (stream : ℕ → ℕ) (ring : List ℕ) → Speaks stream e ring t
   pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (ring : List ℕ) → Follows stream t.rcv e ring t

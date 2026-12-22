@@ -359,6 +359,7 @@ stamped c incoming e stamps t begins may = record {
     };
   iss = begins.iss;
   first = begins.first;
+  empty = begins.empty;
   ours = begins.ours;
   theirs = λ state stream ring.
     let follows = begins.theirs state stream ring in
@@ -1216,7 +1217,7 @@ abbrev pub Settles : Config → (incoming outgoing : ℕ) → (e x : Endpoint) �
 Settles c incoming outgoing e x ring ring' h text out more =
     (now : Case c incoming outgoing e h) → After c incoming e x ring ring' h text out more now.tcb now.seq now.ack
 
-decide-state : (s : State) → ((s ≡ SynSent) ⊎ (s ≡ Closed)) ⊎ ((s ≢ SynSent) × (s ≢ Closed))
+pub decide-state : (s : State) → ((s ≡ SynSent) ⊎ (s ≡ Closed)) ⊎ ((s ≢ SynSent) × (s ≢ Closed))
 decide-state SynSent = inl (inl refl)
 decide-state Closed = inl (inr refl)
 decide-state SynReceived = inr (grind, grind)
