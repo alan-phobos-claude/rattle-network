@@ -596,6 +596,18 @@ fn test_fast_retransmit() {
     p.quiet();
     p.put(seg("A", R, L + 24, 256, b""));
     p.quiet();
+    // A fast retransmit just before the old deadline gets a full RTO of its own.
+    let mut p = start();
+    p.wait(990);
+    for _ in 0..3 {
+        p.put(same());
+    }
+    p.expect("PA", L, R, b"xxxxxx");
+    p.quiet();
+    p.wait(10);
+    p.quiet();
+    assert_eq!(p.alarm(), 990);
+    p.expect("PA", L, R, b"xxxxxx");
     // [fast_retransmit_duplicate_detection_with_data, ..._with_window_update]
     let mut p = start();
     p.put(same());
