@@ -60,6 +60,19 @@ pub record Reopens (c : Config) (old new : Endpoint) : Type 0 where
   pub mss : new.congestion.mss + 12 * one old.connection.terms.timestamps ≤ c.mss
   pub stamps : new.stamps.is_on ≡ true → old.connection.terms.timestamps ≡ true
 
+-- What `fresh` and `lost` promise of new text, for `Urges`.
+pub record IsCareful (nagle : Bool) (old new : Endpoint) (result : Option (ℕ × ℕ × Bool)) : Type 0 where
+  pub small : nagle ≡ true → (offset count : ℕ) (fin : Bool) → result ≡ some (offset, count, fin)
+    → old.send.sent < new.send.sent → fin ≡ false
+    → (count ≡ old.congestion.mss) ⊎ (offset ≡ 0) ⊎ (old.connection.max_send_window / 2 ≤ count)
+  pub idle : result ≡ none → new.send ≡ old.send
+
+-- After a timeout, all that is in flight may be lost.
+pub record IsLost (e : Endpoint) : Type 0 where
+  pub resend : e.resend ≡ false
+  pub place : (e.congestion.phase ≡ Loss) × (e.congestion.again ≡ 0)
+  pub all : (t : Tcb) → Is e.connection t → e.congestion.recover ≡ t.nxt - t.una
+
 -- What the window is before a part's text is taken from it.
 abbrev pub room_for : Connection → Part → ℕ
 room_for c part = c.receive_window + cond (eqb part.at 0) part.keep 0

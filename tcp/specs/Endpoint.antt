@@ -8,7 +8,7 @@
 --
 -- The application's stream and the peer's are functions from positions to bytes, as in Send.antt and Receive.antt.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
@@ -20,10 +20,10 @@ from Rattle.tcp.specs.State use closed as closed_tcb
 from Rattle.tcp.specs.Timer use IsAllowed, Needs, latest
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
-    Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, LastAck, Later, Linger, NoReply, Open, Refusal, Reset,
+    Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, LastAck, Later, Linger, NoReply, Open, Refusal, Reset,
     ResetAck, SynAck, SynReceived, SynSent, TimeWait,
     endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment,
-    endpoint-Stamps as Stamps, timer-Timer as Timer, state-Outcome as Outcome, state-Reply as Reply, state-State as State
+    endpoint-Stamps as Stamps, timer-Timer as Timer, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-State as State
 use Rattle.tcp.types as types
 from Rattle.wire.types use tcp-Header as Header, tcp-Options as Options
 from native.Bool use eqb, ltb
@@ -137,6 +137,18 @@ is_challenge Challenge = true
 is_challenge SynAck = false
 is_challenge (Reset sequence) = false
 is_challenge (ResetAck acknowledgment) = false
+
+abbrev pub is_syn_sent : State → Bool
+is_syn_sent SynSent = true
+is_syn_sent SynReceived = false
+is_syn_sent Established = false
+is_syn_sent FinWait1 = false
+is_syn_sent FinWait2 = false
+is_syn_sent CloseWait = false
+is_syn_sent Closing = false
+is_syn_sent LastAck = false
+is_syn_sent TimeWait = false
+is_syn_sent Closed = false
 
 abbrev pub is_reset : Reply → Bool
 is_reset NoReply = false
@@ -292,6 +304,54 @@ pub record Nexts (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (resul
   -- A packet has room for it with its options. A SYN has 20 bytes of these, and no text.
   pub fits : (s : Segment) → result ≡ some s → header_len s + s.count ≤ max (20 + c.mss) 40
   pub what : Follow e e' t' result
+
+-- The RST that a reply asks for.
+abbrev pub refusal_of : Reply → Option Segment
+refusal_of NoReply = none
+refusal_of types.state-Reply.Syn = none
+refusal_of Later = none
+refusal_of Ack = none
+refusal_of Challenge = none
+refusal_of SynAck = none
+refusal_of (Reset sequence) = some (record {
+  control = record { sequence = sequence; acknowledgment = 0; syn = false; ack = false; rst = true };
+  fin = false; window = 0; mss = none; window_scale = none; timestamps = none; offset = 0; count = 0;
+})
+refusal_of (ResetAck acknowledgment) = some (record {
+  control = record { sequence = 0; acknowledgment = acknowledgment; syn = false; ack = true; rst = true };
+  fin = false; window = 0; mss = none; window_scale = none; timestamps = none; offset = 0; count = 0;
+})
+
+-- Whether a SYN has the window scale. "This option MAY be sent in an initial <SYN> segment [..]. If a TCP receives a <SYN>
+-- segment containing a Window Scale option, it SHOULD send its own [..] in the <SYN,ACK>" (RFC 7323, 2.2), and not if not.
+-- Without the peer's, both scales are 0.
+abbrev pub scales : Connection → Bool
+scales c = is_syn_sent c.state || ltb 0 (c.terms.send_scale + c.terms.receive_scale)
+
+pub record HasOptions (c : Config) (d : Connection) (s : Segment) : Type 0 where
+  -- RFC 9293, 3.7.1: a TCP "SHOULD send an MSS Option in every SYN segment".
+  pub mss : s.mss ≡ some c.mss
+  pub scale : s.window_scale ≡ cond (scales d) (some d.terms.receive_scale) none
+  pub timestamps : is_some s.timestamps ≡ d.terms.timestamps
+
+-- What has to go out does.
+pub record Urges (c : Config) (now : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
+  pub refuses : (reply : Reply) (s : Segment) → e.answer ≡ Refusal reply → refusal_of reply ≡ some s → result ≡ some s
+  pub syn : e.connection.syn_acked ≡ false → e.connection.state ≢ Closed → e.answer ≡ types.endpoint-Answer.Syn
+    → now < e.timer.give_up_at → (s : Segment) × (result ≡ some s) × (s.control.syn ≡ true)
+  -- RFC 6298, 5.4: "retransmit the earliest segment that has not been acknowledged by the TCP receiver".
+  pub again : e.connection.syn_acked ≡ true → e.connection.state ≢ Closed → is_time_wait e.connection.state ≡ false
+    → ((reply : Reply) → e.answer ≢ Refusal reply)
+    → e.connection.unacked ≢ e.connection.next → 0 < e.connection.send_window
+    → e.timer.wait ≡ Flight → e.timer.at ≤ now → now < e.timer.give_up_at
+    → (s : Segment) × (result ≡ some s) × (s.offset ≡ 0) × (0 < s.count + one s.fin)
+  pub options : (s : Segment) → result ≡ some s → s.control.syn ≡ true → HasOptions c e.connection s
+  -- RFC 9293, 3.7.4 and 3.8.6.2.1: new text waits while some is in flight, unless it fills a segment or half of the
+  -- largest window so far, or the FIN is behind it. A probe of a window of 0 is another matter.
+  pub small : c.nagle ≡ true → 0 < e.connection.send_window → (s : Segment) → result ≡ some s
+    → e.send.sent < e'.send.sent → s.fin ≡ false
+    → (s.count ≡ e.congestion.mss) ⊎ (s.offset ≡ 0) ⊎ (e.connection.max_send_window / 2 ≤ s.count)
+  pub idle : result ≡ none → e'.send ≡ e.send
 
 -- ---- What the user does
 
