@@ -5,7 +5,7 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.tcp.specs.Lemmas.Ring use byte-moved, inside-at, outside-at, wrapped
 from Rattle.tcp.specs.Receive use
-    Agree, AreUnused, Carries, Consumes, Delivers, History, Holds, IsPrefix, Joins, Notes, Sound, Starts, Stores, Within, begins, free, reads, run,
+    Agree, AreUnused, Brings, Carries, Consumes, Delivers, Forgets, History, Holds, IsPrefix, Joins, Notes, Puts, Sound, Starts, Stores, Within, begins, free, reads, run,
     stores
 from Rattle.tcp.specs.Ring use Reads, Written, byte, wrap
 from Rattle.tcp.specs.Seq use Takes, min
@@ -83,18 +83,6 @@ kept part text = take part.keep (drop part.skip text)
 pub length-kept : (part : Part) (text : List ℕ) → part.skip + part.keep ≤ length text → length (kept part text) ≡ part.keep
 length-kept part text fits = length-take_of_le part.keep (drop part.skip text) (omega (length-drop part.skip text, fits))
 
--- What is kept is the stream's, from `part.at` beyond the expected position.
-kept-stream : (stream : ℕ → ℕ) (expected at next window seq : ℕ) (text : List ℕ) (part : Part)
-    → expected % 4294967296 ≡ next → Takes next window seq (length text) part → Carries stream expected at seq text
-    → part.skip + part.keep ≤ length text
-    → (i : ℕ) → i < part.keep → get_or (kept part text) i 0 ≡ stream (expected + (part.at + i))
-kept-stream stream expected at next window seq text part is-next takes carries fits i lt =
-    let is = takes expected at is-next carries.0 carries.1 carries.2 in
-    get_or-take part.keep (drop part.skip text) i 0 lt
-    ∙ get_or-drop part.skip text i 0
-    ∙ carries.3 (part.skip + i) (omega (fits, lt))
-    ∙ ap stream (let e : at + (part.skip + i) ≡ expected + (part.at + i) = omega (is.0, is.1) in e)
-
 takes-all : (next window seq len : ℕ) (part : Part) → Takes next window seq len part → (more : ℕ)
     → ((part.at ≡ 0) → part.keep ≤ more)
     → (expected at : ℕ) → expected % 4294967296 ≡ next → at % 4294967296 ≡ seq
@@ -134,8 +122,7 @@ stores-nothing r ring text seq part sound takes nothing = record
   }
 
 -- After the write, everything that was here still is.
-mod _ (r : Receive) (ring ring' text : List ℕ) (seq : ℕ) (part : Part) (sound : Sound (length ring) r)
-    (takes : Takes r.next (length ring - r.len) seq (length text) part) (busy : 0 < part.keep)
+mod _ (r : Receive) (ring ring' text : List ℕ) (part : Part) (sound : Sound (length ring) r) (busy : 0 < part.keep)
     (fits : (part.skip + part.keep ≤ length text) × (part.at + part.keep ≤ length ring - r.len))
     (put : Written ring ring' (wrap (length ring) (r.start + r.len + part.at)) (kept part text)) where
 
@@ -161,18 +148,19 @@ mod _ (r : Receive) (ring ring' text : List ℕ) (seq : ℕ) (part : Part) (soun
       → (n : ℕ) → n < r.len → byte ring' (r.start + n) ≡ stream (read + n)
   ready-kept stream read holds n lt = unread n lt ∙ holds.ready n lt
 
-  arrived : (stream : ℕ → ℕ) (read at : ℕ) → Holds stream read r ring → Carries stream (read + r.len) at seq text
+  arrived : (stream : ℕ → ℕ) (read : ℕ) → Brings stream (read + r.len) part text
       → (i : ℕ) → i < part.keep
       → byte ring' (r.start + r.len + (part.at + i)) ≡ stream (read + r.len + (part.at + i))
-  arrived stream read at holds carries i lt =
+  arrived stream read brings i lt =
       ap (byte ring') (let e : r.start + r.len + (part.at + i) ≡ r.start + (r.len + part.at) + i = omega in e)
       ∙ inside-at r.start (r.len + part.at) i written sound.start room (omega (size, lt))
-      ∙ kept-stream stream (read + r.len) at r.next (length ring - r.len) seq text part (sym holds.next) takes carries
-          fits.0 i lt
+      ∙ get_or-take part.keep (drop part.skip text) i 0 lt
+      ∙ get_or-drop part.skip text i 0
+      ∙ brings i lt
 
-  early-kept : (stream : ℕ → ℕ) (read at : ℕ) → Holds stream read r ring → Carries stream (read + r.len) at seq text
+  early-kept : (stream : ℕ → ℕ) (read : ℕ) → Holds stream read r ring → Brings stream (read + r.len) part text
       → Agree (λ n. byte ring' (r.start + r.len + n)) (λ n. stream (read + r.len + n)) r.runs
-  early-kept stream read at holds carries k i lt below =
+  early-kept stream read holds brings k i lt below =
       let m : ℕ = (run r.runs k).at + i in
       let within = sound.within k lt (omega below) in
       let here : m < length ring - r.len = omega (within.1, below) in
@@ -190,14 +178,14 @@ mod _ (r : Receive) (ring ring' text : List ℕ) (seq : ℕ) (part : Part) (soun
         | inr (inr inside) ↦
             let e : m ≡ part.at + (m - part.at) = omega inside in
             ap (λ m. byte ring' (r.start + r.len + m)) e
-            ∙ arrived stream read at holds carries (m - part.at) (omega inside)
+            ∙ arrived stream read brings (m - part.at) (omega inside)
             ∙ sym (ap (λ m. stream (read + r.len + m)) e)
       ]
 
   -- Bytes that leave a gap.
-  pub stores-early : (runs : List Run) (result : Bool) → 0 < part.at → Notes r.runs runs part.at part.keep result
-      → Stores r (record { next = r.next; start = r.start; len = r.len; has_runs = true; runs = runs }) ring ring' seq text 0
-  stores-early runs result gap notes = record
+  pub puts-early : (runs : List Run) (result : Bool) → 0 < part.at → Notes r.runs runs part.at part.keep result
+      → Puts r (record { next = r.next; start = r.start; len = r.len; has_runs = true; runs = runs }) ring ring' part text 0
+  puts-early runs result gap notes = record
     { size = written.size
     ; sound = record
         { small = sound.small
@@ -210,29 +198,31 @@ mod _ (r : Receive) (ring ring' text : List ℕ) (seq : ℕ) (part : Part) (soun
     ; start = refl
     ; edge = refl
     ; unread = unread
-    ; holds = λ stream read at holds carries. record
+    ; holds = λ stream read holds brings. record
         { next = holds.next
         ; ready = ready-kept stream read holds
         ; early = notes.agree (λ n. byte ring' (r.start + r.len + n)) (λ n. stream (read + r.len + n))
-            (early-kept stream read at holds carries) (arrived stream read at holds carries)
+            (early-kept stream read holds brings) (arrived stream read brings)
         }
-    ; progress = takes-all r.next (length ring - r.len) seq (length text) part takes 0 (λ e. absurd (omega (e, gap)))
-    ; early = λ expected at one other after close busy.
-        let is = takes-early r.next (length ring - r.len) seq (length text) part takes expected at one other after close in
-        (result, rw (sym is.1, sym is.0) notes.noted)
+    ; in_order = λ e. absurd (omega (e, gap))
+    ; alone = λ e. absurd (omega (e, gap))
+    ; gap = λ _. refl
+    ; early = λ _. (result, notes.noted)
+    ; within = λ room fits before. 
+        (omega, subst (λ n. Within n runs) (let e : room ≡ room - 0 = omega in e) (notes.within room fits before))
     }
 
   -- Bytes in order, and the runs that they reach.
-  pub stores-next : (runs : List Run) (more : ℕ) (has_runs : Bool) → part.at ≡ 0
-      → Joins r.runs runs part.keep more has_runs
-      → Stores r (record
+  pub puts-next : (runs : List Run) (more : ℕ) (has_runs : Bool) → part.at ≡ 0
+      → Joins r.runs runs part.keep more has_runs → (r.has_runs ≡ false → more ≡ part.keep)
+      → Puts r (record
           { next = (r.next + more) % 4294967296
           ; start = r.start
           ; len = r.len + more
           ; has_runs = has_runs
           ; runs = runs
-          }) ring ring' seq text more
-  stores-next runs more has_runs none joins = record
+          }) ring ring' part text more
+  puts-next runs more has_runs none joins alone = record
     { size = written.size
     ; sound = record
         { small = sound.small
@@ -247,13 +237,13 @@ mod _ (r : Receive) (ring ring' text : List ℕ) (seq : ℕ) (part : Part) (soun
     ; start = refl
     ; edge = omega (within.0, sound.fits)
     ; unread = unread
-    ; holds = λ stream read at holds carries.
+    ; holds = λ stream read holds brings.
         let f : ℕ → ℕ = λ n. byte ring' (r.start + r.len + n) in
         let g : ℕ → ℕ = λ n. stream (read + r.len + n) in
-        let before : Agree f g r.runs = early-kept stream read at holds carries in
+        let before : Agree f g r.runs = early-kept stream read holds brings in
         let prefix : (i : ℕ) → i < part.keep → f i ≡ g i = λ i lt.
           let e : i ≡ part.at + i = omega none in
-          ap f e ∙ arrived stream read at holds carries i lt ∙ sym (ap g e) in
+          ap f e ∙ arrived stream read brings i lt ∙ sym (ap g e) in
         record
           { next = omega holds.next
           ; ready = λ n lt.
@@ -271,14 +261,57 @@ mod _ (r : Receive) (ring ring' text : List ℕ) (seq : ℕ) (part : Part) (soun
               ∙ joins.agree f g before k i lt below
               ∙ ap stream (let e : read + r.len + (more + m) ≡ read + (r.len + more) + m = omega in e)
           }
-    ; progress = takes-all r.next (length ring - r.len) seq (length text) part takes more (λ _. joins.grows)
-    ; early = λ expected at one other after close busy.
-        let is = takes-early r.next (length ring - r.len) seq (length text) part takes expected at one other after close in
-        absurd (omega (none, is.0, after))
+    ; in_order = λ _. joins.grows
+    ; alone = λ _. alone
+    ; gap = λ e. absurd (omega (e, none))
+    ; early = λ e. absurd (omega (e, none))
+    ; within = λ room fits before. joins.within room (omega fits) before
     }
     where
       within : (more ≤ length ring - r.len) × Within (length ring - r.len - more) runs
       within = joins.within (length ring - r.len) (omega fits.1) sound.within
+
+-- A part that `seq::part` chose is a segment's.
+pub stores-part : (r r' : Receive) (ring ring' text : List ℕ) (seq more : ℕ) (part : Part)
+    → Takes r.next (length ring - r.len) seq (length text) part → 0 < part.keep
+    → part.skip + part.keep ≤ length text
+    → Puts r r' ring ring' part text more → Stores r r' ring ring' seq text more
+stores-part r r' ring ring' text seq more part takes busy fits puts = record
+  { size = puts.size
+  ; sound = puts.sound
+  ; len = puts.len
+  ; start = puts.start
+  ; edge = puts.edge
+  ; unread = puts.unread
+  ; holds = λ stream read at holds carries. puts.holds stream read holds (λ i lt.
+      let is = takes (read + r.len) at (sym holds.next) carries.0 carries.1 carries.2 in
+      carries.3 (part.skip + i) (omega (fits, lt))
+      ∙ ap stream (let e : at + (part.skip + i) ≡ read + r.len + (part.at + i) = omega (is.0, is.1) in e))
+  ; progress = takes-all r.next (length ring - r.len) seq (length text) part takes more puts.in_order
+  ; early = λ expected at one other after close _.
+      let is = takes-early r.next (length ring - r.len) seq (length text) part takes expected at one other after close in
+      let noted = puts.early (omega (is.0, after)) in
+      (noted.0, rw (sym is.1, sym is.0) noted.1)
+  }
+
+pub forgets : (r : Receive)
+    → Forgets r (record { next = r.next; start = r.start; len = r.len; has_runs = false; runs = replicate 4 free })
+forgets r = record
+  { same = (refl, refl, refl)
+  ; none = (refl, unused-none)
+  ; sound = λ size sound. record
+      { small = sound.small
+      ; start = sound.start
+      ; fits = sound.fits
+      ; within = λ k lt busy. absurd (omega (busy, unused-none k lt))
+      ; unused = λ _. unused-none
+      }
+  ; holds = λ stream read ring holds. record
+      { next = holds.next
+      ; ready = holds.ready
+      ; early = λ k i lt below. absurd (omega (below, unused-none k lt))
+      }
+  }
 
 -- ---- Reading
 
@@ -302,6 +335,7 @@ consumes size r count sound some = record
       }
   ; len = refl
   ; next = refl
+  ; runs = refl
   ; edge = omega (sound.fits, some)
   ; holds = λ stream read ring size-is holds.
       let moved : (n : ℕ) → count + n < size → byte ring (wrap size (r.start + count) + n) ≡ byte ring (r.start + count + n) =
@@ -350,6 +384,7 @@ consumes-all size r count sound all no-runs = record
       }
   ; len = refl
   ; next = refl
+  ; runs = refl
   ; edge = omega (sound.fits, all)
   ; holds = λ stream read ring size-is holds. record
       { next = holds.next ∙ ap (λ n. n % 4294967296) (let e : read + r.len ≡ read + count + (r.len - count) = omega all in e)

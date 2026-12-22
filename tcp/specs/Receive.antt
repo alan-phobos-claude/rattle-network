@@ -13,7 +13,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.tcp.specs.Ring use byte
 pub from Rattle.tcp.specs.Ring use Reads
 from Rattle.tcp.specs.Seq use min
-from Rattle.tcp.types use receive-Receive as Receive, receive-Run as Run
+from Rattle.tcp.types use receive-Receive as Receive, receive-Run as Run, seq-Part as Part
 from native.List use drop, get_or, length, take
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌++◌
@@ -124,10 +124,41 @@ pub record Stores (old new : Receive) (ring ring' : List ℕ) (seq : ℕ) (text 
       → (is_noted : Bool)
         × IsNoted new.runs (at - expected) (min (length text) (length ring - old.len - (at - expected))) is_noted
 
+-- The part's bytes are the stream's, `part.at` beyond the one that is expected.
+abbrev pub Brings : (stream : ℕ → ℕ) (expected : ℕ) → Part → List ℕ → Type 0
+Brings stream expected part text =
+    (i : ℕ) → i < part.keep → get_or text (part.skip + i) 0 ≡ stream (expected + (part.at + i))
+
+-- As `Stores`, for a part that is chosen already.
+pub record Puts (old new : Receive) (ring ring' : List ℕ) (part : Part) (text : List ℕ) (more : ℕ) : Type 0 where
+  pub size : length ring' ≡ length ring
+  pub sound : Sound (length ring) new
+  pub len : new.len ≡ old.len + more
+  pub start : new.start ≡ old.start
+  pub edge : window_end (length ring) new % 4294967296 ≡ window_end (length ring) old % 4294967296
+  pub unread : (n : ℕ) → n < old.len → byte ring' (old.start + n) ≡ byte ring (old.start + n)
+  pub holds : (stream : ℕ → ℕ) (read : ℕ)
+      → Holds stream read old ring → Brings stream (read + old.len) part text → Holds stream read new ring'
+  -- What is in order can be read, and maybe more behind it. The rest waits.
+  pub in_order : part.at ≡ 0 → part.keep ≤ more
+  pub alone : part.at ≡ 0 → old.has_runs ≡ false → more ≡ part.keep
+  pub gap : 0 < part.at → more ≡ 0
+  pub early : 0 < part.at → (is_noted : Bool) × IsNoted new.runs part.at part.keep is_noted
+  -- What waits ends where the part did or something before, however much room there is behind.
+  pub within : (room : ℕ) → part.at + part.keep ≤ room → Within room old.runs
+      → (more ≤ room) × Within (room - more) new.runs
+
+pub record Forgets (old new : Receive) : Type 0 where
+  pub same : (new.next ≡ old.next) × (new.start ≡ old.start) × (new.len ≡ old.len)
+  pub none : (new.has_runs ≡ false) × AreUnused new.runs
+  pub sound : (size : ℕ) → Sound size old → Sound size new
+  pub holds : (stream : ℕ → ℕ) (read : ℕ) (ring : List ℕ) → Holds stream read old ring → Holds stream read new ring
+
 pub record Consumes (size : ℕ) (old new : Receive) (count : ℕ) : Type 0 where
   pub sound : Sound size new
   pub len : new.len ≡ old.len - count
   pub next : new.next ≡ old.next
+  pub runs : new.runs ≡ old.runs
   pub edge : window_end size new ≡ window_end size old + count
   pub holds : (stream : ℕ → ℕ) (read : ℕ) (ring : List ℕ) → length ring ≡ size
       → Holds stream read old ring → Holds stream (read + count) new ring

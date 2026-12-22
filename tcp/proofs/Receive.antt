@@ -6,12 +6,14 @@ mod Receive ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌%◌, ◌<◌, ◌≤◌
 from Rattle.tcp.crate.needs use
     receive-impl-Receive-consume-returns-goal, receive-impl-Receive-new-returns-goal,
-    receive-impl-Receive-read-returns-goal, receive-impl-Receive-store-prove-goal,
-    receive-impl-Receive-store-returns-goal, receive-impl-Receive-store-returns-then-at-ne0-goal,
+    receive-impl-Receive-forget-returns-goal, receive-impl-Receive-read-returns-goal,
+    receive-impl-Receive-store-returns-goal, receive-impl-Receive-store-prove-goal,
+    receive-impl-Receive-store-returns-then-keep-eq0-goal, receive-impl-Receive-take-returns-goal,
+    receive-impl-Receive-take-returns-then-at-ne0-goal,
     receive-join-reach-preserved-goal, receive-note-returns-goal, receive-note-runs-init-goal,
     receive-note-runs-preserved-goal
 from Rattle.tcp.specs.Lemmas.Receive use
-    consumes, consumes-all, delivers, kept, part-fits, starts, stores-early, stores-next
+    consumes, consumes-all, delivers, forgets, kept, part-fits, puts-early, puts-next, starts, stores-nothing, stores-part
 from Rattle.tcp.specs.Lemmas.Runs use
     joins-none, noted, noting-apart, noting-free, noting-joined, noting-starts, reaching-joined, reaching-next, run-is
 from Rattle.tcp.specs.Receive use Joins, run
@@ -19,6 +21,7 @@ from Rattle.tcp.specs.Ring use wrap
 from Rattle.tcp.specs.Seq use min
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
 from native.List use drop, length, length-take_of_le
+from std.Bool use false
 from std.List use ◌++◌
 from std.Path use ap, ◌∙◌, ◌≡◌
 
@@ -27,32 +30,28 @@ receive-impl-Receive-new-returns known = starts known.args.next
 
 -- ---- `store`
 
-pub receive-impl-Receive-store-prove {𝓁} : receive-impl-Receive-store-prove-goal {𝓁}
-receive-impl-Receive-store-prove known =
-  rw (known.len.ensures.value, known.len-2.ensures.value) at
-    (part-fits known.args.self.old.next (known.len.result - known.args.self.old.len) known.args.seq known.len-2.result
-      known.part-part.result omega omega known.part-part.ensures.value omega)
+pub receive-impl-Receive-forget-returns {𝓁} : receive-impl-Receive-forget-returns-goal {𝓁}
+receive-impl-Receive-forget-returns known = rw known.end-self (forgets known.args.self.old)
 
-pub receive-impl-Receive-store-returns-then-at-ne0 {𝓁} : receive-impl-Receive-store-returns-then-at-ne0-goal {𝓁}
-receive-impl-Receive-store-returns-then-at-ne0 known =
+pub receive-impl-Receive-take-returns-then-at-ne0 {𝓁} : receive-impl-Receive-take-returns-then-at-ne0-goal {𝓁}
+receive-impl-Receive-take-returns-then-at-ne0 known =
   let old = known.args.self.old in
   let ring = known.args.ring.old in
-  let part = known.part-part.result in
+  let part = known.args.part.now in
   let text = known.args.text.now in
   let at : known.wrap-at.result ≡ wrap (length ring) (old.start + old.len + part.at) = grind_qf in
   let bytes : known.split_at-text.result.0.now ≡ kept part text = grind_qf in
   rw (known.end-self, known.end-ring)
-    (stores-early old ring known.borrow-put.new text known.args.seq part known.requires.sound
-      (rw (known.len.ensures.value, known.len-2.ensures.value) at known.part-part.ensures.value)
-      omega known.prove
+    (puts-early old ring known.borrow-put.new text part known.requires.sound known.requires.some
+      (known.requires.here, known.requires.room)
       (rw (at, bytes) at known.put.ensures.value)
       known.borrow-note.new known.note.result omega known.note.ensures.value)
 
-pub receive-impl-Receive-store-returns {𝓁} : receive-impl-Receive-store-returns-goal {𝓁}
-receive-impl-Receive-store-returns known =
+pub receive-impl-Receive-take-returns {𝓁} : receive-impl-Receive-take-returns-goal {𝓁}
+receive-impl-Receive-take-returns known =
   let old = known.args.self.old in
   let ring = known.args.ring.old in
-  let part = known.part-part.result in
+  let part = known.args.part.now in
   let text = known.args.text.now in
   let after = known.if-has_runs in
   let at : known.wrap-at.result ≡ wrap (length ring) (old.start + old.len + part.at) = grind_qf in
@@ -65,12 +64,32 @@ receive-impl-Receive-store-returns known =
           rw (way.self-has_runs-is, way.self-runs-is, way.more-is, way.if-has_runs.is)
             (joins-none old.runs part.keep (known.requires.sound.unused way.if-has_runs.is))
     ] in
+  let alone : old.has_runs ≡ false → after.more ≡ part.keep = λ none.
+    elim after.branch [ inl way ↦ absurd (grind_qf only (none, way.if-has_runs.is)) | inr way ↦ way.more-is ] in
   rw (known.end-self, known.end-ring, next)
-    (stores-next old ring known.borrow-put.new text known.args.seq part known.requires.sound
-      (rw (known.len.ensures.value, known.len-2.ensures.value) at known.part-part.ensures.value)
-      omega known.prove
+    (puts-next old ring known.borrow-put.new text part known.requires.sound known.requires.some
+      (known.requires.here, known.requires.room)
       (rw (at, bytes) at known.put.ensures.value)
-      after.self-runs after.more after.self-has_runs known.if-at-ne0.is joins)
+      after.self-runs after.more after.self-has_runs known.if-at-ne0.is joins alone)
+
+pub receive-impl-Receive-store-returns {𝓁} : receive-impl-Receive-store-returns-goal {𝓁}
+receive-impl-Receive-store-returns known =
+  let part-is = rw (known.len.ensures.value, known.len-2.ensures.value) at known.part-part.ensures.value in
+  rw known.end-ring
+    (stores-part known.args.self.old _ known.args.ring.old _ known.args.text.now known.args.seq known.take.result
+      known.part-part.result part-is omega known.prove.0 known.take.ensures.value)
+
+pub receive-impl-Receive-store-prove {𝓁} : receive-impl-Receive-store-prove-goal {𝓁}
+receive-impl-Receive-store-prove known =
+  rw (known.len.ensures.value, known.len-2.ensures.value) at
+    (part-fits known.args.self.old.next (known.len.result - known.args.self.old.len) known.args.seq known.len-2.result
+      known.part-part.result omega omega known.part-part.ensures.value omega)
+
+pub receive-impl-Receive-store-returns-then-keep-eq0 {𝓁} : receive-impl-Receive-store-returns-then-keep-eq0-goal {𝓁}
+receive-impl-Receive-store-returns-then-keep-eq0 known =
+  let part-is = rw (known.len.ensures.value, known.len-2.ensures.value) at known.part-part.ensures.value in
+  grind only (stores-nothing known.args.self.old known.args.ring.old known.args.text.now known.args.seq
+    known.part-part.result known.requires.sound part-is known.if-keep-eq0.is, known.end-self, known.end-ring)
 
 -- ---- Reading
 
