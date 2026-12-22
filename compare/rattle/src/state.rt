@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT
+
+//! The TCP state machine by C's calling convention. `compare/src/state.rs` says what the numbers are.
+
+use crate::tcp::read_header;
+use ::tcp::state::{Connection, Outcome, Reply, State, Terms, listen};
+
+fn write_reply(out: &mut [u32; 32], reply: Reply) {
+    let (kind, number) = match reply {
+        Reply::NoReply => (0, 0),
+        Reply::Syn => (1, 0),
+        Reply::Later => (2, 0),
+        Reply::Ack => (3, 0),
+        Reply::Challenge => (4, 0),
+        Reply::SynAck => (5, 0),
+        Reply::Reset(n) => (6, n),
+        Reply::ResetAck(n) => (7, n),
+    };
+    out[0] = kind;
+    out[1] = number;
+}
+
+fn write_connection(out: &mut [u32; 32], c: &Connection, reply: Reply) {
+    out[11] = match c.state {
+        State::SynSent => 0,
+        State::SynReceived => 1,
+        State::Established => 2,
+        State::FinWait1 => 3,
+        State::FinWait2 => 4,
+        State::CloseWait => 5,
+        State::Closing => 6,
+        State::LastAck => 7,
+        State::TimeWait => 8,
+        State::Closed => 9,
+    };
+    out[12] = c.unacked;
+    out[13] = c.next;
+    out[14] = c.send_window;
+    out[15] = c.expected;
+    out[16] = c.receive_window;
+    out[17] = c.terms.mss as u32;
+    out[18] = c.terms.send_scale as u32;
+    out[19] = c.terms.receive_scale as u32;
+    out[20] = c.terms.sack as u32;
+    out[21] = c.terms.timestamps as u32;
+    out[22] = c.send_room();
+    out[23] = c.window(false) as u32;
+    out[24] = c.window(true) as u32;
+    let control = c.control(reply);
+    out[25] = control.sequence;
+    out[26] = control.acknowledgment;
+    out[27] = control.syn as u32 * 4 + control.ack as u32 * 2 + control.rst as u32;
+}
+
+fn write_outcome(out: &mut [u32; 32], o: &Outcome) {
+    write_reply(out, o.reply);
+    out[2] = o.acked;
+    out[3] = o.part.skip;
+    out[4] = o.part.at;
+    out[5] = o.part.keep;
+    out[6] = o.connected as u32;
+    out[7] = o.peer_closed as u32;
+    out[8] = o.reset as u32;
+    out[9] = o.closed as u32;
+    out[10] = o.time_wait as u32;
+}
+
+/// `connection` has 128 bytes, and is written by the calls 0 and 1. The last number of `out` is whether there is one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_state(
+    connection: *mut Connection, call: u32, a: u32, b: u32, fields: *const [u32; 26], out: *mut [u32; 32],
+) {
+    let f = unsafe { *fields };
+    let mut o = [0; 32];
+    let mut reply = Reply::NoReply;
+    if call < 2 {
+        let terms = Terms {
+            mss: 536, send_scale: 0, receive_scale: (b % 256) as u8, sack: b / 256 % 2 == 1, timestamps: b / 512 % 2 == 1,
+        };
+        // The ports, which nothing here looks at, are the ISS and the length.
+        let made = if call == 0 {
+            reply = Reply::Syn;
+            Ok(Connection::open(f[0], a, terms))
+        } else {
+            reply = Reply::SynAck;
+            let mut h = f;
+            h[0] = 0;
+            listen(a, terms, f[0], &read_header(&h), f[1])
+        };
+        match made {
+            Ok(c) => {
+                o[31] = 1;
+                write_reply(&mut o, reply);
+                write_connection(&mut o, &c, reply);
+                unsafe { *connection = c };
+            }
+            Err(instead) => write_reply(&mut o, instead),
+        }
+        unsafe { *out = o };
+        return;
+    }
+    let mut c = unsafe { *connection };
+    if call == 2 {
+        let outcome = c.arrives(&read_header(&f), a);
+        reply = outcome.reply;
+        write_outcome(&mut o, &outcome);
+    } else if call == 3 {
+        c.close();
+    } else if call == 4 {
+        reply = c.abort();
+        write_reply(&mut o, reply);
+    } else if call == 5 {
+        c.time_wait_over();
+    } else if call == 6 {
+        c.sent(a, b != 0);
+    } else if call == 7 {
+        c.filled(a);
+    } else {
+        c.freed(a);
+    }
+    write_connection(&mut o, &c, reply);
+    o[31] = 1;
+    unsafe {
+        *connection = c;
+        *out = o;
+    }
+}
+
+/// `count` segments with `len` bytes, each the next one, and the user takes the text at once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_state_run(connection: *mut Connection, fields: *const [u32; 26], len: u32, count: u32) -> u32 {
+    let mut c = unsafe { *connection };
+    let mut h = read_header(&unsafe { *fields });
+    let mut sum = 0u32;
+    for _ in 0..count {
+        let out = c.arrives(&h, len);
+        c.freed(out.part.keep);
+        h.sequence = h.sequence.wrapping_add(len);
+        sum = sum.wrapping_add(out.part.keep);
+    }
+    unsafe { *connection = c };
+    sum
+}
