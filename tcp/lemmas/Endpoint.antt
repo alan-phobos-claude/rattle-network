@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use Err, Ok, inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Lemmas.Machine use near
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion, largest_flight
 from Rattle.tcp.specs.Endpoint use
-    Agrees, Arrived, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, text_at, window_of
+    Agrees, Answers, Arrived, Replies, is_outdated, remembered, taken, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, text_at, window_of
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Receive use Consumes, Forgets, Holds as HoldsReceived, Puts, Sound as IsSoundReceive, Starts as StartsReceive, Within
 from Rattle.tcp.specs.Send use Advances, Frees as FreesSend, Holds as HoldsSent, Sound as IsSoundSend
@@ -22,7 +22,7 @@ from Rattle.tcp.types use
     CloseWait, Closed, Closing, Established, FinWait1, FinWait2, LastAck, Loss, Nothing, Open, SynReceived, SynSent, TimeWait,
     state-State as State, timer-Settings as Settings,
     congestion-Congestion as Congestion, endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices,
-    endpoint-Segment as Segment, endpoint-Stamps as Stamps, receive-Receive as Receive, receive-Run as Run, send-Send as Send, seq-Part as Part, state-Connection as Connection, state-Outcome as Outcome, state-Terms as Terms,
+    endpoint-Segment as Segment, endpoint-Stamps as Stamps, receive-Receive as Receive, receive-Run as Run, send-Send as Send, seq-Part as Part, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-Terms as Terms,
     timer-Timer as Timer
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from Rattle.wire.types use tcp-Header as Header
@@ -78,7 +78,7 @@ pub record Takes (old new : Endpoint) (ring ring' : List ℕ) (part : Part) (tex
   pub puts : Puts old.receive new.receive ring ring' part text more
   pub fills : Becomes old.connection new.connection (Fills (more - cond (eqb part.at 0) part.keep 0))
   pub same : (new.send ≡ old.send) × (new.congestion ≡ old.congestion) × (new.timer ≡ old.timer)
-      × (new.stamps.is_on ≡ old.stamps.is_on)
+      × (new.stamps ≡ old.stamps)
 
 -- What congestion control promises for numbers that count from SND.UNA.
 abbrev pub IsBehind : (c : Congestion) → (flight : ℕ) → Type 0
@@ -94,7 +94,8 @@ pub record MayCount (c : Config) (outgoing : ℕ) (x : Endpoint) (count acked : 
   pub opening : was_opening ≡ true → x.congestion.phase ≡ Open
 
 pub record Progresses (c : Config) (outgoing : ℕ) (old new : Endpoint) (count acked : ℕ) : Type 0 where
-  pub same : SameConnection old new × (new.receive ≡ old.receive) × (new.stamps.is_on ≡ old.stamps.is_on)
+  pub same : SameConnection old new × (new.receive ≡ old.receive) × (new.stamps ≡ old.stamps)
+  pub acks : (new.timer.ack_at ≡ old.timer.ack_at) × (new.timer.challenge_at ≡ old.timer.challenge_at)
   pub send : FreesSend outgoing old.send new.send acked
   pub timer : IsSoundTimer c.timers new.timer
   pub congestion : IsSoundCongestion new.congestion × (new.congestion.mss ≡ old.congestion.mss)
@@ -103,7 +104,7 @@ pub record Progresses (c : Config) (outgoing : ℕ) (old new : Endpoint) (count 
 
 pub record Repeats (old new : Endpoint) : Type 0 where
   pub same : SameConnection old new × SameBuffers old new × (new.timer ≡ old.timer)
-      × (new.stamps.is_on ≡ old.stamps.is_on)
+      × (new.stamps ≡ old.stamps)
   pub congestion : IsSoundCongestion new.congestion × (new.congestion.mss ≡ old.congestion.mss)
   pub ordinary : old.connection.syn_acked ≡ false → new.congestion ≡ old.congestion
   pub recover : (t : Tcb) → Is old.connection t → IsBehind old.congestion (t.nxt - t.una)
@@ -1063,7 +1064,7 @@ again-counted c incoming outgoing e x z t v out count was heeds is none_new repe
   (rw send was.send, grind only (send, acked), grind only (send, acked),
     λ stream ring size holds.
       subst (λ at. HoldsSent stream at z.send ring) at (rw send holds),
-    (repeats.same.0, repeats.same.1.1, repeats.same.3),
+    (repeats.same.0, repeats.same.1.1, ap (λ s. s.is_on) repeats.same.3),
     (repeats.congestion.0, repeats.congestion.1,
       repeats.recover v heeds.is (subst (IsBehind x.congestion) left heeds.recover),
       λ at. ap (λ g. g.phase) (repeats.ordinary (grind only (heeds.is.syn_acked, at))) ∙ heeds.opening (grind only (at, una, positions))),
@@ -1087,7 +1088,7 @@ counted c incoming outgoing e x z t v out count was heeds is (progressed busy ma
     grind only (frees.sent, heeds.send, few),
     λ stream ring size holds.
       subst (λ at. HoldsSent stream at z.send ring) positions.0 (frees.holds stream (text_at t) ring size (rw heeds.send holds)),
-    (makes.same.0, makes.same.1, makes.same.2),
+    (makes.same.0, makes.same.1, ap (λ s. s.is_on) makes.same.2),
     (makes.congestion.0, makes.congestion.1,
       makes.recover (v.nxt - v.una) (subst (IsBehind x.congestion) left heeds.recover),
       grind only (is, busy, positions, was.is.valid.sent)),
@@ -1097,17 +1098,17 @@ counted c incoming outgoing e x z t v out count was heeds is (heard_again none_n
 counted c incoming outgoing e x z t v out count was heeds is (neither none_new same_x) =
   again-counted c incoming outgoing e x z t v out count was heeds is none_new (rw same_x (repeats-none x heeds.congestion))
 
-pub arrived : (c : Config) (incoming outgoing : ℕ) (e x z w : Endpoint) (ring ring' : List ℕ) (t u v : Tcb) (h : Header) (text : List ℕ)
+pub arrived : (c : Config) (now incoming outgoing : ℕ) (e x z w : Endpoint) (ring ring' : List ℕ) (t u v : Tcb) (h : Header) (text : List ℕ)
       (seq ack : ℕ) (out : Outcome) (more count : ℕ)
     → Sound c incoming outgoing e t → Step t (segment h (length text) seq ack) u out
     → Stored c incoming e x ring ring' t (segment h (length text) seq ack) text out more u v
     → count ≡ v.una - t.una → Counts c outgoing x z count out.acked
-    → Keeps z w → IsSoundTimer c.timers w.timer
-    → Arrived c incoming outgoing e w ring ring' h text (record {
+    → Keeps z w → IsSoundTimer c.timers w.timer → is_outdated e.stamps now h ≡ false → Answers c now e w h (length text) out
+    → Arrived c now incoming outgoing e w ring ring' h text (record {
         readable = more; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed; reset = out.reset;
         closed = out.closed;
       }) t seq ack v
-arrived c incoming outgoing e x z w ring ring' t u v h text seq ack out more count was step is count-is_ counts keeps timer =
+arrived c now incoming outgoing e x z w ring ring' t u v h text seq ack out more count was step is count-is_ counts keeps timer current answers =
   let heeds = is.heeds in
   let positions = heeds.texts in
   let all = counted c incoming outgoing e x z t v out count was heeds count-is_ counts in
@@ -1133,7 +1134,7 @@ arrived c incoming outgoing e x z w ring ring' t u v h text seq ack out more cou
   } in
   record {
     sound = still_;
-    does = steps u out _ step is.fills refl;
+    does = steps u out _ current step is.fills refl answers;
     readable = λ old. rw receive (is.readable old);
     acked = rw send all.1;
     ours = λ stream ring size holds. rw send (all.3 stream ring size holds);
@@ -1267,63 +1268,34 @@ may-take c incoming outgoing e y h text out now prepared some-kept =
     receiving = grind only (kept.receiving, is.alone, is.heeds.is.state);
   }
 
-pub arrives : (c : Config) (incoming outgoing : ℕ) (e x z w : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
+pub arrives : (c : Config) (now incoming outgoing : ℕ) (e x z w : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
       (out : Outcome) (more count : ℕ)
     → Settles c incoming outgoing e x ring ring' h text out more
     → (count + e.connection.unacked) % 4294967296 ≡ x.connection.unacked % 4294967296 → count < 4294967296
     → Counts c outgoing x z count out.acked → Keeps z w → IsSoundTimer c.timers w.timer
+    → is_outdated e.stamps now h ≡ false → Answers c now e w h (length text) out
     → (t : Tcb) → Sound c incoming outgoing e t → (seq ack : ℕ) → Near t.rcv h.sequence seq → Near t.una h.acknowledgment ack
-    → (t' : Tcb) × Arrived c incoming outgoing e w ring ring' h text (record {
+    → (t' : Tcb) × Arrived c now incoming outgoing e w ring ring' h text (record {
         readable = more; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed; reset = out.reset;
         closed = out.closed;
       }) t seq ack t'
-arrives c incoming outgoing e x z w ring ring' h text out more count settled low small counts keeps timer t was seq ack near_seq near_ack =
+arrives c now incoming outgoing e x z w ring ring' h text out more count settled low small counts keeps timer current answers t was seq ack near_seq near_ack =
   let is = settled (record { tcb = t; sound = was; seq = seq; ack = ack; nears = (near_seq, near_ack) }) in
   let moves = count-is c incoming e x e.connection t is.tcb out count was.is is.stored.heeds low small in
-  (is.tcb, arrived c incoming outgoing e x z w ring ring' t is.arrived is.tcb h text seq ack out more count was is.step is.stored moves.0
-    counts keeps timer)
+  (is.tcb, arrived c now incoming outgoing e x z w ring ring' t is.arrived is.tcb h text seq ack out more count was is.step is.stored moves.0
+    counts keeps timer current answers)
 
-pub drops-old : (c : Config) (incoming outgoing : ℕ) (e w : Endpoint) (ring : List ℕ) (h : Header) (text : List ℕ) (t : Tcb) (seq ack : ℕ)
-    → Sound c incoming outgoing e t → Keeps e w → IsSoundTimer c.timers w.timer
-    → Arrived c incoming outgoing e w ring ring h text quiet t seq ack t
-drops-old c incoming outgoing e w ring h text t seq ack was keeps timer = record {
+pub drops-old : (c : Config) (now incoming outgoing : ℕ) (e w : Endpoint) (ring : List ℕ) (h : Header) (text : List ℕ) (t : Tcb) (seq ack : ℕ)
+    → is_outdated e.stamps now h ≡ true → Sound c incoming outgoing e t → Keeps e w → IsSoundTimer c.timers w.timer
+    → Arrived c now incoming outgoing e w ring ring h text quiet t seq ack t
+drops-old c now incoming outgoing e w ring h text t seq ack old was keeps timer = record {
   sound = kept-sound c incoming outgoing e w t was keeps timer;
-  does = drops refl refl;
+  does = drops old refl refl;
   readable = λ _. rw keeps.1.1 omega;
   acked = rw keeps.1.0 omega;
   ours = λ stream ring _ holds. rw keeps.1.0 holds;
   theirs = λ _ stream read follows _. record { holds = rw keeps.1.1 follows.holds; next = rw keeps.1.1 follows.next };
   begins = λ new lives. absurd (lives new);
-}
-
--- PAWS has let the segment through, and `b` is `e` but for the timers.
-abbrev pub Passes : (e b : Endpoint) → Type 0
-Passes e b = (b ≡ e) ⊎ (Keeps e b × ((s : Settings) → IsSoundTimer s e.timer → IsSoundTimer s b.timer))
-
-pub passes-sound : (c : Config) (incoming outgoing : ℕ) (e b : Endpoint) (t : Tcb) → Passes e b
-    → Sound c incoming outgoing e t → Sound c incoming outgoing b t × SameBuffers e b
-passes-sound c incoming outgoing e b t (inl is) was = (rw is was, rw is (refl, refl))
-passes-sound c incoming outgoing e b t (inr keeps) was =
-  (kept-sound c incoming outgoing e b t was keeps.0 (keeps.1 c.timers was.timer), keeps.0.1)
-
-pub passes-case : (c : Config) (incoming outgoing : ℕ) (e b : Endpoint) (h : Header) → Passes e b → Case c incoming outgoing e h
-    → Case c incoming outgoing b h
-passes-case c incoming outgoing e b h passes now = record {
-  tcb = now.tcb; sound = (passes-sound c incoming outgoing e b now.tcb passes now.sound).0; seq = now.seq; ack = now.ack; nears = now.nears
-}
-
-pub arrived-from : (c : Config) (incoming outgoing : ℕ) (e b w : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
-      (n : Notices) (t : Tcb) (seq ack : ℕ) (t' : Tcb)
-    → SameBuffers e b → Arrived c incoming outgoing b w ring ring' h text n t seq ack t'
-    → Arrived c incoming outgoing e w ring ring' h text n t seq ack t'
-arrived-from c incoming outgoing e b w ring ring' h text n t seq ack t' alike is = record {
-  sound = is.sound;
-  does = is.does;
-  readable = λ old. is.readable old ∙ ap (λ r. r.len + n.readable) alike.1;
-  acked = is.acked ∙ ap (λ s. s.len) alike.0;
-  ours = λ stream ring size holds. is.ours stream ring size (rw alike.0 holds);
-  theirs = λ old stream read follows. is.theirs old stream read (record { holds = rw alike.1 follows.holds; next = rw alike.1 follows.next });
-  begins = is.begins;
 }
 
 pub may-count : (c : Config) (incoming outgoing : ℕ) (b x : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
@@ -1357,3 +1329,37 @@ counts-timer c incoming outgoing b x z ring ring' h text out more count now sett
 pub keeps-both : (z y w : Endpoint) → Keeps z y → Keeps y w → Keeps z w
 keeps-both z y w first later =
   (later.0 ∙ first.0, (later.1.0 ∙ first.1.0, later.1.1 ∙ first.1.1), later.2 ∙ first.2, later.3 ∙ first.3, later.4 ∙ first.4)
+
+-- The answers count from the timers that the segment found.
+pub replied : (c : Config) (now : ℕ) (m m' : Timer) (e : Endpoint) (out : Outcome) → Replies c now m e out
+    → m.ack_at ≡ m'.ack_at → m.challenge_at ≡ m'.challenge_at → Replies c now m' e out
+replied c now m m' e out is acks challenges = record {
+  at_once = is.at_once; later = is.later; gaps = is.gaps; challenge = λ reply. rw challenges at is.challenge reply;
+  sooner = rw acks at is.sooner; syn = is.syn; reset = is.reset; linger = is.linger;
+}
+
+pub counts-same : (c : Config) (outgoing : ℕ) (x z : Endpoint) (count acked : ℕ) → Counts c outgoing x z count acked
+    → (z.stamps ≡ x.stamps) × (z.timer.ack_at ≡ x.timer.ack_at) × (z.timer.challenge_at ≡ x.timer.challenge_at)
+counts-same c outgoing x z count acked (progressed busy makes) = (makes.same.2, makes.acks.0, makes.acks.1)
+counts-same c outgoing x z count acked (heard_again none_new repeats) =
+  (repeats.same.3, ap (λ m. m.ack_at) repeats.same.2, ap (λ m. m.challenge_at) repeats.same.2)
+counts-same c outgoing x z count acked (neither none_new same_x) = rw same_x (refl, refl, refl)
+
+span : (acked sequence w : ℕ) → (w + sequence) % 4294967296 ≡ acked % 4294967296 → w < 4294967296 → acked < 4294967296
+    → sequence < 4294967296 → w ≡ (acked + 4294967296 - sequence) % 4294967296
+span acked sequence w low fits small small_too = omega
+
+pub remembers-it : (s : Stamps) (now : ℕ) (h : Header) (len w : ℕ) (reply : Reply) → s.is_on ≡ true
+    → (w + h.sequence) % 4294967296 ≡ s.acked % 4294967296 → w < 4294967296 → w ≤ len → s.acked < 4294967296
+    → h.sequence < 4294967296 → taken s now h reply ≡ remembered s now h len reply
+remembers-it s now h len w reply on low fits within small small_too =
+  grind only (span s.acked h.sequence w low fits small small_too, on, within)
+
+pub keeps-it : (s : Stamps) (now : ℕ) (h : Header) (len w : ℕ) (reply : Reply)
+    → (w + h.sequence) % 4294967296 ≡ s.acked % 4294967296 → w < 4294967296 → len < w → s.acked < 4294967296
+    → h.sequence < 4294967296 → s ≡ remembered s now h len reply
+keeps-it s now h len w reply low fits beyond small small_too =
+  grind only (span s.acked h.sequence w low fits small small_too, beyond)
+
+pub keeps-it-off : (s : Stamps) (now : ℕ) (h : Header) (len : ℕ) (reply : Reply) → s.is_on ≡ false → s ≡ remembered s now h len reply
+keeps-it-off s now h len reply off = grind only (off)

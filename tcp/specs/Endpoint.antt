@@ -20,13 +20,15 @@ from Rattle.tcp.specs.State use closed as closed_tcb
 from Rattle.tcp.specs.Timer use IsAllowed, Needs, latest
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
-    CloseWait, Closed, Closing, Established, FinWait1, FinWait2, LastAck, Open, Reset, ResetAck, SynReceived, SynSent, TimeWait,
+    Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, LastAck, Later, Linger, NoReply, Open, Refusal, Reset,
+    ResetAck, SynAck, SynReceived, SynSent, TimeWait,
     endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment,
-    state-Outcome as Outcome, state-Reply as Reply, state-State as State
+    endpoint-Stamps as Stamps, timer-Timer as Timer, state-Outcome as Outcome, state-Reply as Reply, state-State as State
+use Rattle.tcp.types as types
 from Rattle.wire.types use tcp-Header as Header, tcp-Options as Options
 from native.Bool use eqb, ltb
 from native.List use get_or, length
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -116,21 +118,85 @@ quiet = record {
   readable = 0; acked = 0; connected = false; peer_closed = false; reset = false; closed = false;
 }
 
+-- PAWS, RFC 7323, 5.3: a segment is old if its timestamp is before TS.Recent, unless that is older than 24 days (5.5).
+-- "If a non-<RST> segment is received without a TSopt, a TCP SHOULD silently drop the segment" (3.2).
+abbrev pub is_past : Stamps → (now : ℕ) → Option (ℕ × ℕ) → Bool
+is_past s now none = true
+is_past s now (some (value, echo)) =
+    cond (ltb ((value + 4294967296 - s.recent) % 4294967296) 2147483648) false (cond (ltb 2073600000000 (now - s.recent_at)) false true)
+
+abbrev pub is_outdated : Stamps → (now : ℕ) → Header → Bool
+is_outdated s now h = s.is_on && cond h.rst false (elim h.options [ none ↦ false | some o ↦ is_past s now o.timestamps ])
+
+abbrev pub is_challenge : Reply → Bool
+is_challenge NoReply = false
+is_challenge types.state-Reply.Syn = false
+is_challenge Later = false
+is_challenge Ack = false
+is_challenge Challenge = true
+is_challenge SynAck = false
+is_challenge (Reset sequence) = false
+is_challenge (ResetAck acknowledgment) = false
+
+abbrev pub is_reset : Reply → Bool
+is_reset NoReply = false
+is_reset types.state-Reply.Syn = false
+is_reset Later = false
+is_reset Ack = false
+is_reset Challenge = false
+is_reset SynAck = false
+is_reset (Reset sequence) = true
+is_reset (ResetAck acknowledgment) = true
+
+abbrev pub with_recent : Stamps → (now value : ℕ) → Stamps
+with_recent s now value = record { is_on = s.is_on; base = s.base; recent = value; recent_at = now; acked = s.acked }
+
+abbrev pub taken_from : Stamps → (now : ℕ) → Option (ℕ × ℕ) → Stamps
+taken_from s now none = s
+taken_from s now (some (value, echo)) = with_recent s now value
+
+abbrev pub taken : Stamps → (now : ℕ) → Header → Reply → Stamps
+taken s now h reply = cond (h.rst || is_challenge reply) s (elim h.options [ none ↦ s | some o ↦ taken_from s now o.timestamps ])
+
+-- RFC 7323, 4.3: TS.Recent is the timestamp of a segment that spans Last.ACK.sent, and stays with any other.
+abbrev pub remembered : Stamps → (now : ℕ) → Header → (len : ℕ) → Reply → Stamps
+remembered s now h len reply =
+    cond (s.is_on && cond (ltb len ((s.acked + 4294967296 - h.sequence) % 4294967296)) false true) (taken s now h reply) s
+
+-- What the state machine wants sent is noted, for `next`. `m` are the timers from before.
+pub record Replies (c : Config) (now : ℕ) (m : Timer) (e : Endpoint) (out : Outcome) : Type 0 where
+  pub at_once : out.reply ≡ Ack → e.timer.ack_at ≤ now
+  pub later : out.reply ≡ Later → e.timer.ack_at ≤ now + c.timers.ack_delay
+  -- RFC 5681, 4.2: at once while there is a gap.
+  pub gaps : out.reply ≡ Later → e.receive.has_runs ≡ true → e.timer.ack_at ≤ now
+  -- RFC 5961, 7: unless there were too many.
+  pub challenge : out.reply ≡ Challenge → m.challenge_at ≤ now → e.timer.ack_at ≤ now
+  -- An ACK that was due stays so.
+  pub sooner : e.timer.ack_at ≤ m.ack_at
+  pub syn : (out.reply ≡ types.state-Reply.Syn) ⊎ (out.reply ≡ SynAck) → e.answer ≡ types.endpoint-Answer.Syn
+  pub reset : is_reset out.reply ≡ true → e.answer ≡ Refusal out.reply
+  -- RFC 9293, 3.10.7.4: "restart the 2 MSL timeout".
+  pub linger : out.time_wait ≡ true → (e.timer.wait ≡ Linger) × (e.timer.at ≡ now + c.timers.time_wait)
+
+pub record Answers (c : Config) (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
+  pub replies : Replies c now e.timer e' out
+  pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h len out.reply
+
 -- One segment is one step of the state machine, and then text that waited may fill a gap. RFC 7323's test may drop the
 -- segment before that.
-pub data Advances (t : Tcb) (h : Header) (len seq ack : ℕ) (t' : Tcb) (n : Notices) : Type 0 where
-  drops : t' ≡ t → n ≡ quiet → Advances t h len seq ack t' n
-  steps : (u : Tcb) (out : Outcome) (filled : ℕ) → Step t (segment h len seq ack) u out → Fills filled u t'
+pub data Advances (c : Config) (now : ℕ) (e e' : Endpoint) (t : Tcb) (h : Header) (len seq ack : ℕ) (t' : Tcb) (n : Notices) : Type 0 where
+  drops : is_outdated e.stamps now h ≡ true → t' ≡ t → n ≡ quiet → Advances c now e e' t h len seq ack t' n
+  steps : (u : Tcb) (out : Outcome) (filled : ℕ) → is_outdated e.stamps now h ≡ false → Step t (segment h len seq ack) u out → Fills filled u t'
     → n ≡ record {
         readable = n.readable; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed;
         reset = out.reset; closed = out.closed;
       }
-    → Advances t h len seq ack t' n
+    → Answers c now e e' h len out → Advances c now e e' t h len seq ack t' n
 
-pub record Arrived (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
+pub record Arrived (c : Config) (now incoming outgoing : ℕ) (e e' : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
     (n : Notices) (t : Tcb) (seq ack : ℕ) (t' : Tcb) : Type 0 where
   pub sound : Sound c incoming outgoing e' t'
-  pub does : Advances t h (length text) seq ack t' n
+  pub does : Advances c now e e' t h (length text) seq ack t' n
   pub readable : t.state ≢ SynSent → e'.receive.len ≡ e.receive.len + n.readable
   pub acked : e'.send.len + n.acked ≡ e.send.len
   pub ours : (stream : ℕ → ℕ) (out : List ℕ) → length out ≡ outgoing → Speaks stream e out t → Speaks stream e' out t'

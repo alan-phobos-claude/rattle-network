@@ -343,7 +343,8 @@ impl Endpoint {
 
     /// Gives the connection up. `next` has a RST for the peer.
     pub fn abort(&mut self)
-        ensures { spec.Ends self.old self.new (λ old new. new ≡ state_spec.closed old) }
+        ensures ends { spec.Ends self.old self.new (λ old new. new ≡ state_spec.closed old) }
+        ensures tells { self.new.answer ≡ types.endpoint-Answer.Refusal (state_spec.aborts_with self.old.connection.state self.old.connection.next) }
     {
         self.answer = Answer::Refusal(self.connection.abort());
     }
@@ -378,7 +379,7 @@ impl Endpoint {
         ensures {
             (t : state_spec.Tcb) → spec.Sound config.now (length incoming.old) outgoing self.old t
             → (seq ack : ℕ) → state_spec.Near t.rcv header.now.sequence seq → state_spec.Near t.una header.now.acknowledgment ack
-            → (t' : state_spec.Tcb) × spec.Arrived config.now (length incoming.old) outgoing self.old self.new incoming.old incoming.new
+            → (t' : state_spec.Tcb) × spec.Arrived config.now now (length incoming.old) outgoing self.old self.new incoming.old incoming.new
                 header.now text.now result t seq ack t'
         }
     {
@@ -419,7 +420,8 @@ impl Endpoint {
     fn heeds(&mut self, config: &Config, now: u64, header: &Header, len: u32) -> Outcome
         requires config { spec.IsConfig config.now }
         requires short { len ≤ 65535 }
-        ensures { (incoming outgoing : ℕ) → parts.Prepares config.now incoming outgoing self.old self.new header.now len result }
+        ensures same { (self.new.timer ≡ self.old.timer) × (self.old.connection.state ≢ types.state-State.SynSent → self.new.stamps ≡ self.old.stamps) }
+        ensures prepares { (incoming outgoing : ℕ) → parts.Prepares config.now incoming outgoing self.old self.new header.now len result }
     {
         let was_new = matches!(self.connection.state, State::SynSent);
         let out = self.connection.arrives(header, len);
@@ -437,8 +439,11 @@ impl Endpoint {
     /// ACK. A RST needs none.
     fn is_current(&mut self, now: u64, header: &Header) -> bool
         requires soon { now < timer_spec.latest }
+        requires on { self.old.stamps.is_on ≡ true }
         ensures same { parts.Keeps self.old self.new }
         ensures timer { (s : types.timer-Settings) → timer_spec.Sound s self.old.timer → timer_spec.Sound s self.new.timer }
+        ensures current { result ≡ true → (self.new ≡ self.old) × (spec.is_outdated self.old.stamps now header.now ≡ false) }
+        ensures old { result ≡ false → spec.is_outdated self.old.stamps now header.now ≡ true }
     {
         if header.rst {
             return true;
@@ -465,7 +470,8 @@ impl Endpoint {
     /// our ACK for it was lost. If its timestamp weren't echoed, the peer would measure a far too long round trip.
     #[inline(always)]
     fn remember(&mut self, now: u64, header: &Header, out: &Outcome)
-        ensures { parts.Keeps self.old self.new × (self.new.timer ≡ self.old.timer) }
+        ensures same { parts.Keeps self.old self.new × (self.new.timer ≡ self.old.timer) }
+        ensures stamps { self.new.stamps ≡ spec.taken self.old.stamps now header.now out.now.reply }
     {
         if header.rst || matches!(out.reply, Reply::Challenge) {
             return;
@@ -565,7 +571,9 @@ impl Endpoint {
         requires config { spec.IsConfig config.now }
         requires soon { now < timer_spec.latest }
         requires timer { timer_spec.Sound config.now.timers self.old.timer }
-        ensures { parts.Keeps self.old self.new × timer_spec.Sound config.now.timers self.new.timer }
+        ensures same { parts.Keeps self.old self.new × (self.new.stamps ≡ self.old.stamps) }
+        ensures timer { timer_spec.Sound config.now.timers self.new.timer }
+        ensures replies { spec.Replies config.now now self.old.timer self.new out.now }
     {
         self.timer.heard(now, &config.timers);
         match out.reply {
