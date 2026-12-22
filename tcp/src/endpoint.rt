@@ -14,6 +14,15 @@ use crate::state::{self, Connection, Control, Outcome, Reply, State, Terms};
 use crate::timer::{Due, NEVER, Settings, Timer, Wait, needed};
 use wire::tcp::{Header, NO_OPTIONS};
 
+ghost { use Rattle.tcp.specs.Congestion as congestion_spec };
+ghost { use Rattle.tcp.specs.Endpoint as spec };
+ghost { use Rattle.tcp.specs.Lemmas.Endpoint as parts };
+ghost { use Rattle.tcp.specs.Receive as receive_spec };
+ghost { use Rattle.tcp.specs.Send as send_spec };
+ghost { use Rattle.tcp.specs.State as state_spec };
+ghost { use Rattle.tcp.specs.Timer as timer_spec };
+ghost { use Rattle.wire.specs.Tcp as tcp_spec };
+
 /// What many connections may share.
 #[derive(Clone, Copy)]
 pub struct Config {
@@ -99,7 +108,9 @@ const QUIET: Notices =
     Notices { readable: 0, acked: 0, connected: false, peer_closed: false, reset: false, closed: false };
 
 #[inline(always)]
-fn min(a: u32, b: u32) -> u32 {
+fn min(a: u32, b: u32) -> u32
+    ensures { result ≡ congestion_spec.min a b }
+{
     if a < b { a } else { b }
 }
 
@@ -110,7 +121,9 @@ fn ticks(now: u64) -> u32 {
 }
 
 /// The least shift count with which a header can say `size`.
-fn scale_for(size: u32) -> u8 {
+fn scale_for(size: u32) -> u8
+    ensures { result ≤ 14 }
+{
     let mut scale: u8 = 0;
     'scale: while scale < 14 && size >> (scale as u32) > 65535 {
         scale += 1;
@@ -118,7 +131,9 @@ fn scale_for(size: u32) -> u8 {
     scale
 }
 
-fn offer(config: &Config, size: u32) -> Terms {
+fn offer(config: &Config, size: u32) -> Terms
+    ensures { (result.timestamps ≡ config.now.timestamps) × (result.receive_scale ≤ 14) }
+{
     Terms {
         mss: config.usual_mss,
         send_scale: 0,
@@ -129,14 +144,19 @@ fn offer(config: &Config, size: u32) -> Terms {
 }
 
 /// The longest text that we send in a segment: what the peer takes and what fits, less the options (RFC 9293, 3.7.1).
-fn longest(config: &Config, terms: &Terms) -> u16 {
+fn longest(config: &Config, terms: &Terms) -> u16
+    requires { spec.IsConfig config.now }
+    ensures { (0 < result) × (result + 12 * state_spec.one terms.now.timestamps ≤ config.now.mss) }
+{
     let mss = if terms.mss < config.mss { terms.mss } else { config.mss };
     let mss = if terms.timestamps { mss.saturating_sub(12) } else { mss };
     if mss == 0 { 1 } else { mss }
 }
 
 /// A RST, or nothing.
-pub fn refusal(reply: Reply) -> Option<Segment> {
+pub fn refusal(reply: Reply) -> Option<Segment>
+    ensures { (s : types.endpoint-Segment) → result ≡ Some s → spec.IsReset s }
+{
     let control = match reply {
         Reply::Reset(sequence) => Control { sequence, acknowledgment: 0, syn: false, ack: false, rst: true },
         Reply::ResetAck(acknowledgment) => Control { sequence: 0, acknowledgment, syn: false, ack: true, rst: true },
@@ -151,7 +171,10 @@ pub fn refusal(reply: Reply) -> Option<Segment> {
 /// that the peer sends no tiny segments (RFC 9293, 3.8.6.2.2). It ends no earlier than before, unless what is
 /// free ends less than one unit behind that, so that a header can't say it.
 #[inline(always)]
-fn window(room: u32, promised: u32, step: u32, scale: u32) -> u16 {
+fn window(room: u32, promised: u32, step: u32, scale: u32) -> u16
+    requires { (promised ≤ room) × (room ≤ 1073741824) × (scale ≤ 14) }
+    ensures { parts.Fits room promised step scale result }
+{
     let wanted = if room - promised >= step { room } else { promised };
     let units = wanted >> scale;
     let said = units << scale;
@@ -162,7 +185,11 @@ fn window(room: u32, promised: u32, step: u32, scale: u32) -> u16 {
 impl Segment {
     /// The wire's header for it.
     #[inline(always)]
-    pub fn header(&self, source_port: u16, destination_port: u16) -> Header {
+    pub fn header(&self, source_port: u16, destination_port: u16) -> Header
+        requires { spec.header_len self.now + self.now.count ≤ 65535 }
+        ensures encodes { tcp_spec.Encodes result self.now.count }
+        ensures says { spec.HeaderOf self.now source_port destination_port result }
+    {
         let mut options = NO_OPTIONS;
         options.mss = self.mss;
         options.window_scale = self.window_scale;
@@ -192,7 +219,12 @@ impl Segment {
 }
 
 impl Endpoint {
-    fn start(config: &Config, now: u64, connection: Connection, iss: u32, base: u32) -> Endpoint {
+    fn start(config: &Config, now: u64, connection: Connection, iss: u32, base: u32) -> Endpoint
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires tcb { parts.HasTcb connection }
+        ensures { parts.StartsWith config.now connection iss result }
+    {
         let mut timer = Timer::new(&config.timers);
         timer.start(now, &config.timers, Wait::Flight);
         Endpoint {
@@ -210,7 +242,12 @@ impl Endpoint {
 
     /// Opens a connection. `incoming` is the size of the ring for what is received. `iss` is the initial sequence
     /// number and `base` what our timestamps count from, and both should be hard to guess (RFC 6528).
-    pub fn connect(config: &Config, now: u64, incoming: usize, iss: u32, base: u32) -> Endpoint {
+    pub fn connect(config: &Config, now: u64, incoming: usize, iss: u32, base: u32) -> Endpoint
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires size { spec.IsSize incoming }
+        ensures { spec.Connects config.now incoming iss result }
+    {
         let size = incoming as u32;
         Endpoint::start(config, now, Connection::open(iss, size, offer(config, size)), iss, base)
     }
@@ -218,7 +255,12 @@ impl Endpoint {
     /// What a listener makes of a segment with `len` bytes of text: a new connection, or maybe a RST to send.
     pub fn accept(
         config: &Config, now: u64, incoming: usize, iss: u32, base: u32, header: &Header, len: u32,
-    ) -> Result<Endpoint, Option<Segment>> {
+    ) -> Result<Endpoint, Option<Segment>>
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires size { spec.IsSize incoming }
+        ensures { spec.Accepts config.now incoming iss header.now result }
+    {
         let size = incoming as u32;
         match state::listen(size, offer(config, size), iss, header, len) {
             Err(reply) => Err(refusal(reply)),
@@ -232,13 +274,17 @@ impl Endpoint {
 
     /// SND.NXT - SND.UNA
     #[inline(always)]
-    fn flight(&self) -> u32 {
+    fn flight(&self) -> u32
+        ensures { (t : state_spec.Tcb) → state_spec.Is self.now.connection t → result ≡ t.nxt - t.una }
+    {
         self.connection.next.wrapping_sub(self.connection.unacked)
     }
 
     /// Whether the user has closed, and our FIN waits or is in flight.
     #[inline(always)]
-    fn has_closed(&self) -> bool {
+    fn has_closed(&self) -> bool
+        ensures { result ≡ state_spec.may_send_fin self.now.connection.state }
+    {
         matches!(self.connection.state, State::FinWait1 | State::Closing | State::LastAck)
     }
 
@@ -246,7 +292,10 @@ impl Endpoint {
 
     /// Takes as much of `text` as there is room for, and gives how much that was. It is 0 after `close`.
     #[inline(always)]
-    pub fn write(&mut self, outgoing: &mut [u8], text: &[u8]) -> usize {
+    pub fn write(&mut self, outgoing: &mut [u8], text: &[u8]) -> usize
+        requires { send_spec.Sound (length outgoing.old) self.old.send }
+        ensures { spec.Writes self.old self.new outgoing.old outgoing.new text.now result }
+    {
         match self.connection.state {
             State::Established | State::CloseWait | State::SynSent | State::SynReceived => self.send.write(outgoing, text),
             _ => 0,
@@ -255,43 +304,63 @@ impl Endpoint {
 
     /// The bytes that can be read, in up to two parts.
     #[inline(always)]
-    pub fn readable<'a>(&self, incoming: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+    pub fn readable<'a>(&self, incoming: &'a [u8]) -> (&'a [u8], &'a [u8])
+        requires { receive_spec.Sound (length incoming.now) self.now.receive }
+        ensures { receive_spec.Reads incoming.now self.now.receive.start self.now.receive.len (result.0.now ++ result.1.now) }
+    {
         self.receive.readable(incoming)
     }
 
     /// The user is done with the first `count` bytes of `readable`.
     #[inline(always)]
-    pub fn consume(&mut self, incoming: usize, count: u32) {
+    pub fn consume(&mut self, incoming: usize, count: u32)
+        requires sound { receive_spec.Sound incoming self.old.receive }
+        requires some { count ≤ self.old.receive.len }
+        ensures { spec.Reads incoming self.old self.new count }
+    {
         self.receive.consume(incoming, count);
         self.connection.freed(count);
     }
 
     /// Moves what can be read to `out`, as far as it fits, and gives how much that was.
     #[inline(always)]
-    pub fn read(&mut self, incoming: &[u8], out: &mut [u8]) -> usize {
+    pub fn read(&mut self, incoming: &[u8], out: &mut [u8]) -> usize
+        requires { receive_spec.Sound (length incoming.now) self.old.receive }
+        ensures reads { spec.Reads (length incoming.now) self.old self.new result }
+        ensures delivers { receive_spec.Delivers self.old.receive self.new.receive incoming.now out.old out.new result }
+    {
         let count = self.receive.read(incoming, out);
         self.connection.freed(count as u32);
         count
     }
 
     /// Nothing more will be written. The FIN goes out behind all text.
-    pub fn close(&mut self) {
+    pub fn close(&mut self)
+        ensures { spec.Ends self.old self.new state_spec.Closes }
+    {
         self.connection.close();
     }
 
     /// Gives the connection up. `next` has a RST for the peer.
-    pub fn abort(&mut self) {
+    pub fn abort(&mut self)
+        ensures { spec.Ends self.old self.new (λ old new. new ≡ state_spec.closed old) }
+    {
         self.answer = Answer::Refusal(self.connection.abort());
     }
 
     #[inline(always)]
-    pub fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool
+        ensures { result ≡ true ↔ self.now.connection.state ≡ types.state-State.Closed }
+    {
         matches!(self.connection.state, State::Closed)
     }
 
     /// When `next` may have something to send, if nothing else happens before.
     #[inline(always)]
-    pub fn deadline(&self) -> u64 {
+    pub fn deadline(&self) -> u64
+        ensures closed { self.now.connection.state ≡ types.state-State.Closed → result ≡ timer_spec.never }
+        ensures open { self.now.connection.state ≢ types.state-State.Closed → timer_spec.IsNext self.now.timer result }
+    {
         if self.is_closed() { NEVER } else { self.timer.deadline() }
     }
 
@@ -301,7 +370,18 @@ impl Endpoint {
     #[inline(always)]
     pub fn arrives(
         &mut self, config: &Config, now: u64, outgoing: usize, incoming: &mut [u8], header: &Header, text: &[u8],
-    ) -> Notices {
+    ) -> Notices
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires short { length text.now ≤ 65535 }
+        requires sound { spec.IsSound config.now (length incoming.old) outgoing self.old }
+        ensures {
+            (t : state_spec.Tcb) → spec.Sound config.now (length incoming.old) outgoing self.old t
+            → (seq ack : ℕ) → state_spec.Near t.rcv header.now.sequence seq → state_spec.Near t.una header.now.acknowledgment ack
+            → (t' : state_spec.Tcb) × spec.Arrived config.now (length incoming.old) outgoing self.old self.new incoming.old incoming.new
+                header.now text.now result t seq ack t'
+        }
+    {
         if self.stamps.is_on && !self.is_current(now, header) {
             return QUIET;
         }
@@ -344,7 +424,11 @@ impl Endpoint {
 
     /// PAWS (RFC 7323, 5.3). A segment without the timestamps that we agreed on is dropped (3.2), and an old one gets an
     /// ACK. A RST needs none.
-    fn is_current(&mut self, now: u64, header: &Header) -> bool {
+    fn is_current(&mut self, now: u64, header: &Header) -> bool
+        requires soon { now < timer_spec.latest }
+        ensures same { parts.Keeps self.old self.new }
+        ensures timer { (s : types.timer-Settings) → timer_spec.Sound s self.old.timer → timer_spec.Sound s self.new.timer }
+    {
         if header.rst {
             return true;
         }
@@ -369,7 +453,9 @@ impl Endpoint {
     /// TS.Recent, by RFC 7323, 4.3: from a segment that spans Last.ACK.sent. This may be the last segment again, since
     /// our ACK for it was lost. If its timestamp weren't echoed, the peer would measure a far too long round trip.
     #[inline(always)]
-    fn remember(&mut self, now: u64, header: &Header, out: &Outcome) {
+    fn remember(&mut self, now: u64, header: &Header, out: &Outcome)
+        ensures { parts.Keeps self.old self.new × (self.new.timer ≡ self.old.timer) }
+    {
         if header.rst || matches!(out.reply, Reply::Challenge) {
             return;
         }
@@ -382,7 +468,11 @@ impl Endpoint {
     }
 
     /// After a segment in SYN-SENT, which may have been the peer's SYN.
-    fn opens(&mut self, config: &Config, now: u64, header: &Header) {
+    fn opens(&mut self, config: &Config, now: u64, header: &Header)
+        requires config { spec.IsConfig config.now }
+        ensures none { (self.old.connection.state ≡ types.state-State.SynSent) ⊎ (self.old.connection.state ≡ types.state-State.Closed) → self.new ≡ self.old }
+        ensures opens { self.old.connection.state ≢ types.state-State.SynSent → self.old.connection.state ≢ types.state-State.Closed → parts.Reopens config.now self.old self.new }
+    {
         if matches!(self.connection.state, State::SynSent | State::Closed) {
             return;
         }
@@ -399,7 +489,17 @@ impl Endpoint {
 
     /// Stores the text. Returns how many more bytes can be read.
     #[inline(always)]
-    fn take(&mut self, incoming: &mut [u8], text: &[u8], part: &Part) -> u32 {
+    fn take(&mut self, incoming: &mut [u8], text: &[u8], part: &Part) -> u32
+        requires sound { receive_spec.Sound (length incoming.old) self.old.receive }
+        requires short { length text.now ≤ 65535 }
+        requires some { 0 < part.now.keep }
+        requires here { part.now.skip + part.now.keep ≤ length text.now }
+        requires room { part.now.at + part.now.keep ≤ parts.room_for self.old.connection part.now }
+        requires free { parts.room_for self.old.connection part.now + self.old.receive.len ≤ length incoming.old }
+        requires waiting { receive_spec.Within (parts.room_for self.old.connection part.now) self.old.receive.runs }
+        requires receiving { (state_spec.is_receiving self.old.connection.state ≡ true) ⊎ ((self.old.receive.has_runs ≡ false) × (part.now.at ≡ 0)) }
+        ensures { parts.Takes self.old self.new incoming.old incoming.new part.now text.now result }
+    {
         let more = self.receive.take(incoming, part, text);
         let taken = if part.at == 0 { part.keep } else { 0 };
         if more != taken {
@@ -412,7 +512,17 @@ impl Endpoint {
     #[inline(always)]
     fn progress(
         &mut self, config: &Config, now: u64, outgoing: usize, header: &Header, count: u32, acked: u32, was_opening: bool,
-    ) {
+    )
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires send { send_spec.Sound outgoing self.old.send × (acked ≤ self.old.send.sent) }
+        requires timer { timer_spec.Sound config.now.timers self.old.timer }
+        requires congestion { congestion_spec.Sound self.old.congestion }
+        requires some { (0 < count) × (count ≤ congestion_spec.largest_flight) }
+        requires tcb { parts.HasTcb self.old.connection }
+        requires opening { was_opening ≡ true → self.old.congestion.phase ≡ types.congestion-Phase.Open }
+        ensures { parts.Progresses config.now outgoing self.old self.new count acked }
+    {
         self.send.free(outgoing, acked);
         let echoed = if self.timer.is_timing || !self.stamps.is_on { None } else { self.echoed(now, header) };
         self.timer.acknowledged(now, &config.timers, header.acknowledgment, echoed);
@@ -432,7 +542,11 @@ impl Endpoint {
     }
 
     /// Maybe a duplicate ACK by RFC 5681, 2. Its text and its window are checked already.
-    fn repeated(&mut self, header: &Header, out: &Outcome) {
+    fn repeated(&mut self, header: &Header, out: &Outcome)
+        requires congestion { congestion_spec.Sound self.old.congestion }
+        requires tcb { parts.HasTcb self.old.connection }
+        ensures { parts.Repeats self.old self.new }
+    {
         if header.ack
             && header.acknowledgment == self.connection.unacked
             && !(header.syn || header.fin || header.rst)
@@ -446,7 +560,12 @@ impl Endpoint {
 
     /// Sees to the reply, and to what the timers have to know.
     #[inline(always)]
-    fn answers(&mut self, config: &Config, now: u64, out: &Outcome, readable: u32) {
+    fn answers(&mut self, config: &Config, now: u64, out: &Outcome, readable: u32)
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires timer { timer_spec.Sound config.now.timers self.old.timer }
+        ensures { parts.Keeps self.old self.new × timer_spec.Sound config.now.timers self.new.timer }
+    {
         self.timer.heard(now, &config.timers);
         match out.reply {
             Reply::NoReply => {}
@@ -476,7 +595,16 @@ impl Endpoint {
     /// The next segment to send, which the caller has to send now. Call this until it gives `None`.
     /// `incoming` is the size of the ring for what is received.
     #[inline(always)]
-    pub fn next(&mut self, config: &Config, now: u64, incoming: usize) -> Option<Segment> {
+    pub fn next(&mut self, config: &Config, now: u64, incoming: usize) -> Option<Segment>
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires size { incoming ≤ 1073741824 }
+        requires sound { (outgoing : ℕ) × spec.IsSound config.now incoming outgoing self.old }
+        ensures {
+            (outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now incoming outgoing self.old t
+            → (t' : state_spec.Tcb) × spec.Nexts config.now incoming outgoing self.old self.new result t t'
+        }
+    {
         if self.is_usual(now) {
             if let Some((offset, count, fin)) = self.fresh(config, now) {
                 let sequence = self.connection.unacked.wrapping_add(offset);
@@ -485,10 +613,13 @@ impl Endpoint {
         } else if let Some(segment) = self.unusual(config, now, incoming) {
             return Some(segment);
         }
-        if matches!(self.connection.state, State::Closed | State::SynSent) {
+        if self.is_closed() {
             return None;
         }
         self.settle(config, now);
+        if matches!(self.connection.state, State::SynSent) {
+            return None;
+        }
         if self.timer.ack_at <= now || self.has_news(config, incoming) {
             return Some(self.segment(config, now, incoming, self.connection.next, 0, 0, false));
         }
@@ -497,7 +628,9 @@ impl Endpoint {
 
     /// Whether there can only be new text, a FIN or an ACK to send.
     #[inline(always)]
-    fn is_usual(&self, now: u64) -> bool {
+    fn is_usual(&self, now: u64) -> bool
+        ensures { result ≡ true → parts.IsUsual self.now }
+    {
         matches!(self.answer, Answer::Nothing)
             && self.connection.syn_acked
             && !self.resend
@@ -507,7 +640,16 @@ impl Endpoint {
             && !self.is_closed()
     }
 
-    fn unusual(&mut self, config: &Config, now: u64, incoming: usize) -> Option<Segment> {
+    fn unusual(&mut self, config: &Config, now: u64, incoming: usize) -> Option<Segment>
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires size { incoming ≤ 1073741824 }
+        requires sound { (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config.now incoming outgoing self.old }
+        ensures {
+            (size outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now size outgoing self.old t
+            → (t' : state_spec.Tcb) × parts.Unusually config.now size outgoing self.old self.new result t t'
+        }
+    {
         if let Answer::Refusal(reply) = self.answer {
             self.answer = Answer::Nothing;
             return refusal(reply);
@@ -544,7 +686,14 @@ impl Endpoint {
         Some(self.segment(config, now, incoming, sequence, offset, count, fin))
     }
 
-    fn timed_out(&mut self, config: &Config, now: u64) {
+    fn timed_out(&mut self, config: &Config, now: u64)
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires timer { timer_spec.Sound config.now.timers self.old.timer }
+        requires congestion { congestion_spec.Sound self.old.congestion }
+        requires tcb { parts.HasTcb self.old.connection }
+        ensures { parts.TimesOut config.now self.old self.new }
+    {
         let is_syn = !self.connection.syn_acked;
         if is_syn {
             self.congestion.syn_resent();
@@ -557,7 +706,10 @@ impl Endpoint {
     }
 
     /// The SYN or the SYN-ACK, if it has to go out now.
-    fn syn(&mut self, config: &Config, now: u64) -> Option<Segment> {
+    fn syn(&mut self, config: &Config, now: u64) -> Option<Segment>
+        requires { self.old.connection.syn_acked ≡ false }
+        ensures { (size outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now size outgoing self.old t → parts.Unusually config.now size outgoing self.old self.new result t t }
+    {
         if !matches!(self.answer, Answer::Syn) {
             return None;
         }
@@ -591,7 +743,12 @@ impl Endpoint {
     }
 
     /// A zero-window probe is the first byte that isn't acknowledged, or the FIN if there is none.
-    fn probe(&mut self) -> (u32, bool) {
+    fn probe(&mut self) -> (u32, bool)
+        requires open { (self.old.connection.syn_acked ≡ true) × (self.old.connection.state ≢ types.state-State.Closed) }
+        requires sound { (config : types.endpoint-Config) × (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config incoming outgoing self.old }
+        requires busy { (t : state_spec.Tcb) → state_spec.Is self.old.connection t → parts.IsBusy self.old t }
+        ensures { (config : types.endpoint-Config) → parts.Pick config self.old self.new (Some (0, result.0, result.1)) }
+    {
         if self.send.sent != 0 {
             return (1, false);
         }
@@ -611,7 +768,11 @@ impl Endpoint {
     }
 
     /// What to send again now, or new text once that is done.
-    fn lost(&mut self, config: &Config, now: u64) -> Option<(u32, u32, bool)> {
+    fn lost(&mut self, config: &Config, now: u64) -> Option<(u32, u32, bool)>
+        requires sound { (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config.now incoming outgoing self.old }
+        requires open { (self.old.connection.syn_acked ≡ true) × (self.old.connection.state ≢ types.state-State.Closed) }
+        ensures { parts.Pick config.now self.old self.new result }
+    {
         let flight = self.flight();
         let window = self.connection.send_window;
         let mss = self.congestion.mss;
@@ -642,7 +803,12 @@ impl Endpoint {
 
     /// New text or the FIN, if it is time for either: where it starts, how many bytes, and whether the FIN is behind it.
     #[inline(always)]
-    fn fresh(&mut self, config: &Config, now: u64) -> Option<(u32, u32, bool)> {
+    fn fresh(&mut self, config: &Config, now: u64) -> Option<(u32, u32, bool)>
+        requires sound { (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config.now incoming outgoing self.old }
+        requires open { (self.old.connection.syn_acked ≡ true) × (self.old.connection.state ≢ types.state-State.Closed) }
+        requires new { parts.IsNew self.old.congestion }
+        ensures { parts.Pick config.now self.old self.new result }
+    {
         let available = self.send.len - self.send.sent;
         let fin_waits = self.has_closed() && !self.connection.fin_sent;
         if available == 0 && !fin_waits {
@@ -674,7 +840,11 @@ impl Endpoint {
     #[inline(always)]
     fn segment(
         &mut self, config: &Config, now: u64, incoming: usize, sequence: u32, offset: u32, count: u32, fin: bool,
-    ) -> Segment {
+    ) -> Segment
+        requires tcb { parts.HasTcb self.old.connection }
+        requires size { incoming ≤ 1073741824 }
+        ensures { parts.Cuts self.old self.new sequence offset count fin result }
+    {
         let expected = self.connection.expected;
         let window = self.offer(config, incoming);
         self.timer.ack_sent();
@@ -693,7 +863,9 @@ impl Endpoint {
 
     /// How much of the free room was offered already.
     #[inline(always)]
-    fn promised(&self) -> u32 {
+    fn promised(&self) -> u32
+        ensures { parts.Promises self.now result }
+    {
         let ahead = self.edge.wrapping_sub(self.connection.expected);
         // More text than offered may have come.
         if ahead < 2147483648 { min(ahead, self.connection.receive_window) } else { 0 }
@@ -701,13 +873,18 @@ impl Endpoint {
 
     /// The window for the next header, which is offered with that.
     #[inline(always)]
-    fn offer(&mut self, config: &Config, incoming: usize) -> u16 {
+    fn offer(&mut self, config: &Config, incoming: usize) -> u16
+        requires tcb { parts.HasTcb self.old.connection }
+        requires size { incoming ≤ 1073741824 }
+        ensures same { parts.KeepsAll self.old self.new }
+        ensures offers { parts.OffersWindow self.old self.new result }
+    {
         let promised = self.promised();
         let step = min((incoming / 2) as u32, config.mss as u32);
         let scale = self.connection.terms.receive_scale as u32 % 16;
         let window = window(self.connection.receive_window, promised, step, scale);
         let offered = (window as u32) << scale;
-        if offered > promised {
+        if offered >= promised {
             self.edge = self.connection.expected.wrapping_add(offered);
         }
         window
@@ -715,7 +892,10 @@ impl Endpoint {
 
     /// Whether to tell the peer of new room: it has little left, and much more is free.
     #[inline(always)]
-    fn has_news(&self, config: &Config, incoming: usize) -> bool {
+    fn has_news(&self, config: &Config, incoming: usize) -> bool
+        requires tcb { parts.HasTcb self.now.connection }
+        requires size { incoming ≤ 1073741824 }
+    {
         let promised = self.promised();
         let half = (incoming / 2) as u32;
         promised <= half
@@ -725,7 +905,14 @@ impl Endpoint {
 
     /// Sets the timers for what is in flight or waits now.
     #[inline(always)]
-    fn settle(&mut self, config: &Config, now: u64) {
+    fn settle(&mut self, config: &Config, now: u64)
+        requires config { spec.IsConfig config.now }
+        requires soon { now < timer_spec.latest }
+        requires timer { timer_spec.Sound config.now.timers self.old.timer }
+        ensures same { parts.Keeps self.old self.new }
+        ensures timer { timer_spec.Sound config.now.timers self.new.timer }
+        ensures rests { (t : state_spec.Tcb) → state_spec.Is self.old.connection t → parts.Waits self.new t }
+    {
         let is_waiting = self.send.len != self.send.sent || self.has_closed() && !self.connection.fin_sent;
         let is_shut = self.connection.syn_acked && self.connection.send_window == 0;
         let is_lingering = matches!(self.connection.state, State::TimeWait);
@@ -734,8 +921,11 @@ impl Endpoint {
 }
 
 /// The timestamps after the peer's SYN.
-fn learned(stamps: Stamps, now: u64, terms: &Terms, header: &Header) -> Stamps {
+fn learned(stamps: Stamps, now: u64, terms: &Terms, header: &Header) -> Stamps
+    ensures { result.is_on ≡ true → terms.now.timestamps ≡ true }
+{
     let mut stamps = stamps;
+    stamps.is_on = false;
     if terms.timestamps
         && let Some(options) = &header.options
         && let Some((value, _)) = options.timestamps

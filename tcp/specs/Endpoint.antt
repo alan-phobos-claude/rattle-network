@@ -1,0 +1,304 @@
+-- SPDX-License-Identifier: MIT
+
+-- One end of a connection.
+--
+-- `Sound` ties the parts' numbers to the one control block `t` of the state machine, whose positions never wrap: the
+-- send buffer starts with the first byte that isn't acknowledged, the receive buffer ends before RCV.NXT, and so on.
+-- Every call keeps it, and moves `t` only as the RFC's state machine allows.
+--
+-- The application's stream and the peer's are functions from positions to bytes, as in Send.antt and Receive.antt.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌≢◌, ◌⊎◌
+from Rattle.tcp.specs.Seq use min
+from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
+from Rattle.tcp.specs.Receive use Holds as HoldsReceived, Sound as IsSoundReceive, Within
+from Rattle.tcp.specs.Send use Holds as HoldsSent, Sound as IsSoundSend
+from Rattle.tcp.specs.State use
+    Fills, Frees, Is, MaySend, Sends, Step, Tcb, is_some, is_time_wait, largest_window, max, may_send_fin, one, segment
+from Rattle.tcp.specs.State use closed as closed_tcb
+from Rattle.tcp.specs.Timer use IsAllowed, Needs, latest
+from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
+from Rattle.tcp.types use
+    CloseWait, Closed, Closing, Established, FinWait1, FinWait2, LastAck, Open, Reset, ResetAck, SynReceived, SynSent, TimeWait,
+    endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment,
+    state-Outcome as Outcome, state-Reply as Reply, state-State as State
+from Rattle.wire.types use tcp-Header as Header, tcp-Options as Options
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record IsConfig (c : Config) : Type 0 where
+  pub timers : IsAllowed c.timers
+  -- A segment has room for its timestamps and one byte, and with any header it fits an IP packet.
+  pub mss : (13 ≤ c.mss) × (c.mss ≤ 65495)
+
+-- ---- Positions
+
+-- Whether all that the peer sends has come, and with it the FIN.
+abbrev pub has_ended : State → Bool
+has_ended SynSent = false
+has_ended SynReceived = false
+has_ended Established = false
+has_ended FinWait1 = false
+has_ended FinWait2 = false
+has_ended CloseWait = true
+has_ended Closing = true
+has_ended LastAck = true
+has_ended TimeWait = true
+has_ended Closed = false
+
+-- Whether RCV.NXT says anything about the receive buffer. It has no meaning before the peer's SYN, and once the
+-- connection is closed nothing more comes.
+abbrev pub is_following : State → Bool
+is_following SynSent = false
+is_following SynReceived = true
+is_following Established = true
+is_following FinWait1 = true
+is_following FinWait2 = true
+is_following CloseWait = true
+is_following Closing = true
+is_following LastAck = true
+is_following TimeWait = true
+is_following Closed = false
+
+-- The position of the first byte that isn't acknowledged, or where the next one goes. SND.UNA is before it until our
+-- SYN is acknowledged, and behind it once our FIN is.
+abbrev pub text_at : Tcb → ℕ
+text_at t = t.una + one (eqb t.una t.iss) - one (t.fin_sent && eqb t.una t.nxt)
+
+pub record Sound (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (t : Tcb) : Type 0 where
+  pub is : Is e.connection t
+  pub send : IsSoundSend outgoing e.send
+  pub sent : t.nxt ≡ text_at t + e.send.sent + one t.fin_sent
+  -- The FIN is behind all text.
+  pub last : t.fin_sent ≡ true → e.send.sent ≡ e.send.len
+  pub receive : IsSoundReceive incoming e.receive
+  -- The window is never more than what is free. It is less by at most what a header can't say, and the FIN.
+  pub room : t.rcv_wnd + e.receive.len ≤ incoming
+  pub wide : incoming ≤ t.rcv_wnd + e.receive.len + 16385
+  pub waiting : Within t.rcv_wnd e.receive.runs
+  pub congestion : IsSoundCongestion e.congestion
+  pub mss : e.congestion.mss + 12 * one t.terms.timestamps ≤ c.mss
+  -- What may have been lost is in flight.
+  pub recover : e.congestion.phase ≢ Open → e.congestion.recover ≤ t.nxt - t.una
+  pub opening : t.una ≡ t.iss → e.congestion.phase ≡ Open
+  pub timer : IsSoundTimer c.timers e.timer
+  pub stamps : e.stamps.is_on ≡ true → t.terms.timestamps ≡ true
+
+abbrev pub IsSound : Config → (incoming outgoing : ℕ) → Endpoint → Type 0
+IsSound c incoming outgoing e = (t : Tcb) × Sound c incoming outgoing e t
+
+-- ---- The streams
+
+-- The application's stream, which starts behind our SYN.
+abbrev pub Speaks : (stream : ℕ → ℕ) → Endpoint → (ring : List ℕ) → Tcb → Type 0
+Speaks stream e ring t = HoldsSent stream (text_at t) e.send ring
+
+-- The peer's stream, of which the application has read all before `read`.
+pub record Follows (stream : ℕ → ℕ) (read : ℕ) (e : Endpoint) (ring : List ℕ) (t : Tcb) : Type 0 where
+  pub holds : HoldsReceived stream read e.receive ring
+  pub next : is_following t.state ≡ true → read + e.receive.len + one (has_ended t.state) ≡ t.rcv
+
+-- A segment's text is the stream's, from the position `seq` on.
+abbrev pub Agrees : (stream : ℕ → ℕ) → (seq : ℕ) → List ℕ → Type 0
+Agrees stream seq text = (i : ℕ) → i < length text → get_or text i 0 ≡ stream (seq + i)
+
+-- ---- What arrives
+
+abbrev pub quiet : Notices
+quiet = record {
+  readable = 0; acked = 0; connected = false; peer_closed = false; reset = false; closed = false;
+}
+
+-- One segment is one step of the state machine, and then text that waited may fill a gap. RFC 7323's test may drop the
+-- segment before that.
+pub data Advances (t : Tcb) (h : Header) (len seq ack : ℕ) (t' : Tcb) (n : Notices) : Type 0 where
+  drops : t' ≡ t → n ≡ quiet → Advances t h len seq ack t' n
+  steps : (u : Tcb) (out : Outcome) (filled : ℕ) → Step t (segment h len seq ack) u out → Fills filled u t'
+    → n ≡ record {
+        readable = n.readable; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed;
+        reset = out.reset; closed = out.closed;
+      }
+    → Advances t h len seq ack t' n
+
+pub record Arrived (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
+    (n : Notices) (t : Tcb) (seq ack : ℕ) (t' : Tcb) : Type 0 where
+  pub sound : Sound c incoming outgoing e' t'
+  pub does : Advances t h (length text) seq ack t' n
+  pub readable : t.state ≢ SynSent → e'.receive.len ≡ e.receive.len + n.readable
+  pub acked : e'.send.len + n.acked ≡ e.send.len
+  pub ours : (stream : ℕ → ℕ) (out : List ℕ) → Speaks stream e out t → Speaks stream e' out t'
+  pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (read : ℕ)
+    → Follows stream read e ring t → Agrees stream seq text → Follows stream read e' ring' t'
+  -- The peer's SYN says where its stream starts.
+  pub begins : t.state ≡ SynSent → t'.state ≢ SynSent → t'.state ≢ Closed
+    → (t'.rcv ≡ seq + 1) × ((stream : ℕ → ℕ) → Follows stream t'.rcv e' ring' t')
+
+-- ---- What is sent
+
+-- What sending does to the state: nothing, more is in flight, or the connection ends.
+pub data Sending (t t' : Tcb) : Type 0 where
+  same : t' ≡ t → Sending t t'
+  sends : (count : ℕ) (fin : Bool) → MaySend t count fin → Sends count fin t t' → Sending t t'
+  gives_up : t' ≡ closed_tcb t → Sending t t'
+  waited : t.state ≡ TimeWait → t' ≡ closed_tcb t → Sending t t'
+
+-- A header's length, with the options that the segment has.
+abbrev pub header_len : Segment → ℕ
+header_len s = 20 + 4 * one (is_some s.mss) + 4 * one (is_some s.window_scale) + 12 * one (is_some s.timestamps)
+
+-- A RST, for `refuse` or `abort` or from an endpoint that gives up.
+pub record IsReset (s : Segment) : Type 0 where
+  pub control : (s.control.rst ≡ true) × (s.control.syn ≡ false)
+  pub empty : (s.count ≡ 0) × (s.fin ≡ false)
+  pub len : header_len s ≡ 20
+
+-- What a header's window means, in bytes.
+abbrev pub window_of : Tcb → (window : ℕ) → ℕ
+window_of t window = window * 2 ^ t.terms.receive_scale
+
+-- RFC 9293, 3.8.6: "a receiver SHOULD NOT shrink the window". `edge` is the end of the largest one so far, unless the peer
+-- has sent 2 ^ 31 bytes beyond that. Only what a header can't say is taken back: less than one unit.
+abbrev pub Offers : (old new : Endpoint) → Tcb → (window : ℕ) → Type 0
+Offers old new t window =
+    (edge : ℕ) → edge % 4294967296 ≡ old.edge → edge ≤ t.rcv + t.rcv_wnd → t.rcv ≤ edge + 2147483647
+    → ((edge ≤ t.rcv + window_of t window) ⊎ ((t.rcv_wnd < window_of t window + 2 ^ t.terms.receive_scale) ⊎ (window ≡ 65535)))
+      × (new.edge ≡ max edge (t.rcv + window_of t window) % 4294967296)
+
+-- Any segment behind the handshake. `t` is the state once it is sent.
+pub record Says (old new : Endpoint) (t : Tcb) (s : Segment) : Type 0 where
+  pub plain : (s.control.syn ≡ false) × (s.control.rst ≡ false) × (s.control.ack ≡ true)
+  pub acknowledgment : s.control.acknowledgment ≡ t.rcv % 4294967296
+  pub window : window_of t s.window ≤ t.rcv_wnd
+  pub offers : Offers old new t s.window
+  -- The text is what was sent at its position, now or before, and so is the FIN.
+  pub here : s.offset + s.count ≤ new.send.sent
+  pub sequence : 0 < s.count + one s.fin → s.control.sequence ≡ (text_at t + s.offset) % 4294967296
+  pub fin : s.fin ≡ true → (t.fin_sent ≡ true) × (t.una < t.nxt) × (s.offset + s.count ≡ new.send.sent)
+  -- All of it is in the peer's window, but for the one byte or the FIN of a zero-window probe.
+  pub in_window : 0 < s.count + one s.fin → s.offset + s.count + one s.fin ≤ max t.wnd 1
+  -- Without text, the peer has nothing to take: it is SND.NXT, or just before SND.UNA for keep-alive.
+  pub empty : s.count + one s.fin ≡ 0
+    → (s.control.sequence ≡ t.nxt % 4294967296) ⊎ ((s.control.sequence + 1) % 4294967296 ≡ t.una % 4294967296)
+
+-- The SYN or the SYN-ACK, at the first position of our stream.
+pub record Opens (t : Tcb) (s : Segment) : Type 0 where
+  pub unacked : t.una ≡ t.iss
+  pub syn : (s.control.syn ≡ true) × (s.control.rst ≡ false) × (s.fin ≡ false) × (s.count ≡ 0)
+  pub sequence : s.control.sequence ≡ t.iss % 4294967296
+  pub acknowledges : s.control.ack ≡ true → s.control.acknowledgment ≡ t.rcv % 4294967296
+  pub first : t.state ≡ SynSent → s.control.ack ≡ false
+  pub window : s.window ≤ t.rcv_wnd
+
+pub data Tells (old new : Endpoint) (t : Tcb) (s : Segment) : Type 0 where
+  resets : IsReset s → Tells old new t s
+  opens : Opens t s → Tells old new t s
+  says : Says old new t s → Tells old new t s
+
+-- Whether text or our FIN has yet to be sent.
+abbrev pub is_waiting : Endpoint → Tcb → Bool
+is_waiting e t = cond (eqb e.send.len e.send.sent) (may_send_fin t.state && cond t.fin_sent false true) true
+
+-- P9: the timers know what there is to wait for.
+abbrev pub Rests : Endpoint → Tcb → Type 0
+Rests e t =
+    t.state ≢ Closed
+    → Needs (is_time_wait t.state) (ltb t.una t.nxt) (is_waiting e t) (ltb t.iss t.una && eqb t.wnd 0) e.timer.wait
+
+abbrev pub Follow : (old new : Endpoint) → Tcb → Option Segment → Type 0
+Follow old new t none = Rests new t
+Follow old new t (some s) = Tells old new t s
+
+-- The next segment. It carries the application's stream, since neither the buffers nor their positions change.
+pub record Nexts (c : Config) (incoming outgoing : ℕ) (e e' : Endpoint) (result : Option Segment) (t t' : Tcb) : Type 0 where
+  pub sound : Sound c incoming outgoing e' t'
+  pub does : Sending t t'
+  pub ours : (stream : ℕ → ℕ) (out : List ℕ) → Speaks stream e out t → Speaks stream e' out t'
+  pub theirs : e'.receive ≡ e.receive
+  -- A packet has room for it with its options. A SYN has 20 bytes of these, and no text.
+  pub fits : (s : Segment) → result ≡ some s → header_len s + s.count ≤ max (20 + c.mss) 40
+  pub what : Follow e e' t' result
+
+-- ---- What the user does
+
+-- Where the user may still write.
+abbrev pub may_write : State → Bool
+may_write SynSent = true
+may_write SynReceived = true
+may_write Established = true
+may_write FinWait1 = false
+may_write FinWait2 = false
+may_write CloseWait = true
+may_write Closing = false
+may_write LastAck = false
+may_write TimeWait = false
+may_write Closed = false
+
+-- The stream goes on with the text's first `count` bytes.
+pub record Writes (e e' : Endpoint) (ring ring' text : List ℕ) (count : ℕ) : Type 0 where
+  pub all : count ≡ cond (may_write e.connection.state) (min (length text) (length ring - e.send.len)) 0
+  pub size : length ring' ≡ length ring
+  pub sound : (c : Config) (incoming : ℕ) (t : Tcb)
+    → Sound c incoming (length ring) e t → Sound c incoming (length ring) e' t
+  pub ours : (stream : ℕ → ℕ) (t : Tcb) → Speaks stream e ring t
+    → ((i : ℕ) → i < count → get_or text i 0 ≡ stream (text_at t + e.send.len + i)) → Speaks stream e' ring' t
+  pub theirs : e'.receive ≡ e.receive
+
+-- The user has read `count` bytes, and the window may grow.
+pub record Reads (incoming : ℕ) (e e' : Endpoint) (count : ℕ) : Type 0 where
+  pub sound : (c : Config) (outgoing : ℕ) (t : Tcb) → Sound c incoming outgoing e t
+    → (t' : Tcb) × Sound c incoming outgoing e' t' × Frees count t t'
+      × ((stream : ℕ → ℕ) (read : ℕ) (ring : List ℕ) → length ring ≡ incoming
+        → Follows stream read e ring t → Follows stream (read + count) e' ring t')
+  pub ours : e'.send ≡ e.send
+
+-- CLOSE or ABORT, which don't touch the buffers.
+pub record Ends (e e' : Endpoint) (Does : Tcb → Tcb → Type 0) : Type 0 where
+  pub sound : (c : Config) (incoming outgoing : ℕ) (t : Tcb) → Sound c incoming outgoing e t
+    → (t' : Tcb) × Sound c incoming outgoing e' t' × Does t t'
+  pub buffers : (e'.send ≡ e.send) × (e'.receive ≡ e.receive)
+
+-- ---- New connections
+
+-- A size that a ring may have.
+abbrev pub IsSize : ℕ → Type 0
+IsSize size = (0 < size) × (size ≤ 1073741824)
+
+pub record Begins (c : Config) (incoming : ℕ) (e : Endpoint) (t : Tcb) : Type 0 where
+  pub sound : (outgoing : ℕ) → IsSize outgoing → Sound c incoming outgoing e t
+  pub iss : (t.una ≡ t.iss) × (t.nxt ≡ t.iss + 1)
+  -- Our stream starts behind the SYN, and the peer's behind its own.
+  pub ours : (stream : ℕ → ℕ) (ring : List ℕ) → Speaks stream e ring t
+  pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (ring : List ℕ) → Follows stream t.rcv e ring t
+
+-- OPEN.
+abbrev pub Connects : Config → (incoming iss : ℕ) → Endpoint → Type 0
+Connects c incoming iss e =
+    (at : ℕ) → 2147483648 ≤ at → at % 4294967296 ≡ iss
+    → (t : Tcb) × Begins c incoming e t × (t.iss ≡ at) × (t.state ≡ SynSent) × (t.rcv ≡ 4294967296)
+
+-- A listener takes a SYN without an ACK, and refuses others with a RST or not at all.
+abbrev pub Accepts : Config → (incoming iss : ℕ) → Header → Result Endpoint (Option Segment) → Type 0
+Accepts c incoming iss h (Err none) = ⊤
+Accepts c incoming iss h (Err (some s)) = IsReset s
+Accepts c incoming iss h (Ok e) =
+    (at : ℕ) → 2147483648 ≤ at → at % 4294967296 ≡ iss
+    → (seq : ℕ) → 2147483648 ≤ seq → seq % 4294967296 ≡ h.sequence
+    → (h.syn ≡ true) × (h.ack ≡ false) × (h.rst ≡ false)
+      × ((t : Tcb) × Begins c incoming e t × (t.iss ≡ at) × (t.state ≡ SynReceived) × (t.rcv ≡ seq + 1))
+
+-- ---- The wire
+
+-- The header that a segment gets.
+pub record HeaderOf (s : Segment) (source_port destination_port : ℕ) (h : Header) : Type 0 where
+  pub ports : (h.source_port ≡ source_port) × (h.destination_port ≡ destination_port)
+  pub numbers : (h.sequence ≡ s.control.sequence) × (h.acknowledgment ≡ s.control.acknowledgment) × (h.window ≡ s.window)
+  pub flags : (h.syn ≡ s.control.syn) × (h.ack ≡ s.control.ack) × (h.rst ≡ s.control.rst) × (h.fin ≡ s.fin)
+  pub len : h.header_len ≡ header_len s
+  pub options : (o : Options) → h.options ≡ some o
+    → (o.mss ≡ s.mss) × (o.window_scale ≡ s.window_scale) × (o.timestamps ≡ s.timestamps)
+  pub has_options : is_some h.options ≡ true

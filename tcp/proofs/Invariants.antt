@@ -3,8 +3,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌
-from Rattle.tcp.crate.given use receive-join-given, receive-note-given
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.tcp.crate.given use endpoint-scale_for-given, receive-join-given, receive-note-given
 from Rattle.tcp.specs.Lemmas.Runs use Moving, Noting, Reaching, used
 
 abbrev pub receive-note {𝓁} : receive-note-given {𝓁, _}
@@ -20,3 +20,6 @@ receive-join = record
   ; move = λ now. Moving now.runs-initial.old now.runs.old now.end now.j now.has_runs
   ; move-measure = λ now. 4 - now.j
   }
+
+abbrev pub endpoint-scale_for {𝓁} : endpoint-scale_for-given {𝓁, _}
+endpoint-scale_for = record { scale = λ now. now.scale ≤ 14; scale-measure = λ now. 14 - now.scale }

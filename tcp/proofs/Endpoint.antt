@@ -1,0 +1,28 @@
+-- SPDX-License-Identifier: MIT
+
+-- The goals of endpoint.rt.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Endpoint ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from Rattle.tcp.crate.needs use
+    endpoint-window-returns-goal
+from Rattle.tcp.specs.Lemmas.Endpoint use power, window-is
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub endpoint-window-returns {𝓁} : endpoint-window-returns-goal {𝓁}
+endpoint-window-returns known =
+  let a = known.args in
+  let p = 2 ^ a.scale in
+  let unit = power a.scale known.requires.2 in
+  let units = known.units.result in
+  let down : units * p ≤ known.if-room-step.wanted = rw known.units.is omega in
+  let said : known.said.result ≡ units * p = omega (known.said.is, down, known.ranges-if-room-step.wanted) in
+  let is = window-is a.room a.promised a.step known.if-room-step.wanted units known.after-if-said-promised.units
+      known.if-units-lt65535.value p known.requires.0
+      (grind only (known.if-room-step.branch)) unit.0 known.units.is
+      (grind only (known.after-if-said-promised.branch, said, unit))
+      (grind only (known.if-units-lt65535.branch)) in
+  record { within = is.0; kept = is.1; grows = is.2 }
