@@ -5,5 +5,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 rattle_library(
     name = "tcp",
     visibility = ["//visibility:public"],
-    deps = ["@rattle//library/std"],
+    deps = [
+        "//wire",
+        "@rattle//library/std",
+    ],
 )

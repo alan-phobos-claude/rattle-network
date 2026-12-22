@@ -1,0 +1,641 @@
+// SPDX-License-Identifier: MIT
+
+//! The states of RFC 9293, 3.3.2, and what a segment or a call by the user does to them (3.10).
+//!
+//! A `Connection` has no buffers and no timers. The caller gives an `Outcome`'s part to the receive buffer and frees
+//! what `acked` says in the send buffer. Then it sends the reply, now or with the next text.
+
+use crate::seq::{Part, acked, is_acceptable, part};
+use wire::tcp::{Header, Options};
+
+ghost { use Rattle.tcp.specs.Lemmas.State as parts };
+ghost { use Rattle.tcp.specs.State as spec };
+
+/// The states but LISTEN, which is a `Listener`.
+#[derive(Clone, Copy)]
+pub enum State {
+    SynSent,
+    SynReceived,
+    Established,
+    FinWait1,
+    FinWait2,
+    CloseWait,
+    Closing,
+    LastAck,
+    TimeWait,
+    Closed,
+}
+
+/// What the options of both SYNs agree on. Until the peer's has come, it is what we offer.
+#[derive(Clone, Copy)]
+pub struct Terms {
+    /// The longest text that the peer takes. In an offer, what to assume if the peer doesn't say it.
+    pub mss: u16,
+    /// The peer's shift count, at most 14.
+    pub send_scale: u8,
+    /// Ours, at most 14.
+    pub receive_scale: u8,
+    pub sack: bool,
+    pub timestamps: bool,
+}
+
+/// All sequence numbers are modulo 2^32.
+#[derive(Clone, Copy)]
+pub struct Connection {
+    /// SND.UNA, the oldest unacknowledged number.
+    pub unacked: u32,
+    /// SND.NXT. What is sent again doesn't change it.
+    pub next: u32,
+    /// SND.WND, unscaled.
+    pub send_window: u32,
+    /// The largest that `send_window` has been.
+    pub max_send_window: u32,
+    /// SND.WL1, the sequence number of the segment that last set `send_window`.
+    pub updated_at: u32,
+    /// RCV.NXT, the next number that we expect.
+    pub expected: u32,
+    /// RCV.WND: how much text we can take from `expected` on.
+    pub receive_window: u32,
+    pub state: State,
+    /// Whether the peer has acknowledged our SYN.
+    pub syn_acked: bool,
+    /// Whether `next` is behind our FIN.
+    pub fin_sent: bool,
+    pub terms: Terms,
+}
+
+/// What to put into the header of a segment without text.
+#[derive(Clone, Copy)]
+pub struct Control {
+    pub sequence: u32,
+    pub acknowledgment: u32,
+    pub syn: bool,
+    pub ack: bool,
+    pub rst: bool,
+}
+
+/// The segment to send back. All but the resets have the numbers that are current when they are sent.
+#[derive(Clone, Copy)]
+pub enum Reply {
+    NoReply,
+    Syn,
+    /// An ACK that may wait for text to go with, but not for long.
+    Later,
+    Ack,
+    /// An ACK that may be left out if there were too many of them.
+    Challenge,
+    SynAck,
+    /// A RST with this sequence number.
+    Reset(u32),
+    /// A RST with the sequence number 0 that acknowledges this.
+    ResetAck(u32),
+}
+
+#[derive(Clone, Copy)]
+pub struct Outcome {
+    pub reply: Reply,
+    /// How many bytes of our text are newly acknowledged.
+    pub acked: u32,
+    /// What to keep of the segment's text.
+    pub part: Part,
+    /// The handshake is done.
+    pub connected: bool,
+    /// The peer sends nothing more.
+    pub peer_closed: bool,
+    /// The connection is gone, and the user should be told that it was reset.
+    pub reset: bool,
+    /// The connection is gone.
+    pub closed: bool,
+    /// The wait of TIME-WAIT starts, maybe again.
+    pub time_wait: bool,
+}
+
+const NOTHING: Part = Part { skip: 0, at: 0, keep: 0 };
+
+#[inline(always)]
+fn only(again: bool, reply: Reply) -> Outcome
+    ensures { result ≡ spec.only again reply }
+{
+    Outcome {
+        reply,
+        acked: 0,
+        part: NOTHING,
+        connected: false,
+        peer_closed: false,
+        reset: false,
+        closed: false,
+        time_wait: again,
+    }
+}
+
+#[inline(always)]
+fn closes(told: bool, reply: Reply) -> Outcome
+    ensures { result ≡ spec.closes told reply }
+{
+    let mut out = only(false, reply);
+    out.reset = told;
+    out.closed = true;
+    out
+}
+
+/// How to refuse a segment that is for no connection, or for none that could take it.
+pub fn refuse(header: &Header, len: u32) -> Reply
+    ensures {
+        result ≡ spec.refusal header.now.ack header.now.rst header.now.syn header.now.fin
+            header.now.sequence header.now.acknowledgment len
+    }
+{
+    if header.rst {
+        Reply::NoReply
+    } else if header.ack {
+        Reply::Reset(header.acknowledgment)
+    } else {
+        Reply::ResetAck(
+            header.sequence.wrapping_add(len).wrapping_add(header.syn as u32).wrapping_add(header.fin as u32),
+        )
+    }
+}
+
+fn agree(ours: Terms, options: &Options) -> Terms
+    ensures { result ≡ spec.agree ours options.now }
+{
+    let mss = match options.mss {
+        None => ours.mss,
+        Some(mss) => if mss == 0 { ours.mss } else if mss < 48 { 48 } else { mss },
+    };
+    let (send_scale, receive_scale) = match options.window_scale {
+        None => (0, 0),
+        Some(scale) => (if scale < 14 { scale } else { 14 }, ours.receive_scale),
+    };
+    let timestamps = match options.timestamps {
+        None => false,
+        Some(_) => ours.timestamps,
+    };
+    Terms { mss, send_scale, receive_scale, sack: ours.sack && options.sack_permitted, timestamps }
+}
+
+/// 65535 << 14, the largest window that a header can say.
+const LARGEST_WINDOW: u32 = 1073725440;
+
+/// 3.10.7.2: a segment with `len` bytes of text arrives in LISTEN, where the user has room for `window` bytes.
+/// Gives a connection in SYN-RECEIVED, whose SYN is to be acknowledged by `Reply::SynAck`, or what to reply instead.
+pub fn listen(window: u32, terms: Terms, iss: u32, header: &Header, len: u32) -> Result<Connection, Reply>
+    ensures { spec.Listened window terms iss header.now len result }
+{
+    if header.rst || header.ack {
+        return Err(refuse(header, len));
+    }
+    if !header.syn {
+        return Err(Reply::NoReply);
+    }
+    let Some(options) = &header.options else {
+        return Err(refuse(header, len));
+    };
+    let mut connection = Connection::open(iss, window, terms);
+    connection.synchronize(header, options);
+    Ok(connection)
+}
+
+impl Connection {
+    /// 3.10.1: an active OPEN, with room for `window` bytes. `Reply::Syn` is to be sent.
+    pub fn open(iss: u32, window: u32, terms: Terms) -> Connection
+        ensures { spec.Opened iss window terms result }
+    {
+        Connection {
+            unacked: iss,
+            next: iss.wrapping_add(1),
+            send_window: 0,
+            max_send_window: 0,
+            updated_at: 0,
+            expected: 0,
+            receive_window: if window < LARGEST_WINDOW { window } else { LARGEST_WINDOW },
+            state: State::SynSent,
+            syn_acked: false,
+            fin_sent: false,
+            terms: Terms {
+                mss: terms.mss,
+                send_scale: 0,
+                receive_scale: if terms.receive_scale < 14 { terms.receive_scale } else { 14 },
+                sack: terms.sack,
+                timestamps: terms.timestamps,
+            },
+        }
+    }
+
+    /// 3.10.4: the user sends nothing more. The FIN goes out with `sent`, behind all text.
+    pub fn close(&mut self)
+        ensures { spec.Becomes self.old self.new spec.Closes }
+    {
+        self.state = match self.state {
+            State::SynSent => State::Closed,
+            State::SynReceived | State::Established => State::FinWait1,
+            State::CloseWait => State::LastAck,
+            state => state,
+        };
+    }
+
+    /// 3.10.5: the user gives the connection up. Returns what to tell the peer.
+    pub fn abort(&mut self) -> Reply
+        ensures { spec.Becomes self.old self.new (λ old new. new ≡ spec.closed old) }
+        ensures tells { result ≡ spec.aborts_with self.old.state self.old.next }
+    {
+        let told = is_told(self.state) && !matches!(self.state, State::SynSent);
+        self.state = State::Closed;
+        if told { Reply::Reset(self.next) } else { Reply::NoReply }
+    }
+
+    /// 3.10.8: two maximum segment lifetimes have passed since `Outcome::time_wait`.
+    pub fn time_wait_over(&mut self)
+        ensures { spec.Becomes self.old self.new spec.Waited }
+    {
+        if is_time_wait(self.state) {
+            self.state = State::Closed;
+        }
+    }
+
+    /// How many bytes of new text the peer's window has room for.
+    pub fn send_room(&self) -> u32
+        ensures { spec.HasRoom self.now result }
+    {
+        let may_send = matches!(
+            self.state,
+            State::Established | State::CloseWait | State::FinWait1 | State::Closing | State::LastAck
+        );
+        if !may_send || !self.syn_acked || self.fin_sent {
+            return 0;
+        }
+        self.send_window.saturating_sub(self.next.wrapping_sub(self.unacked))
+    }
+
+    /// `count` bytes of new text have been sent, and maybe the FIN behind them. For what is sent again, there is
+    /// nothing to tell.
+    pub fn sent(&mut self, count: u32, fin: bool)
+        requires { (t : spec.Tcb) → spec.Is self.old t → spec.MaySend t count fin }
+        ensures { spec.Becomes self.old self.new (spec.Sends count fin) }
+    {
+        self.next = self.next.wrapping_add(count).wrapping_add(fin as u32);
+        self.fin_sent = fin;
+    }
+
+    /// The gap before `count` bytes of text that `Outcome::part` gave earlier is now filled.
+    pub fn filled(&mut self, count: u32)
+        requires { (count ≤ self.old.receive_window) × (spec.is_receiving self.old.state ≡ true) }
+        ensures { spec.Becomes self.old self.new (spec.Fills count) }
+    {
+        self.expected = self.expected.wrapping_add(count);
+        self.receive_window -= count;
+        if self.updated_at.wrapping_sub(self.expected) >= 2147483648 {
+            self.updated_at = self.expected;
+        }
+    }
+
+    /// 3.10.3: the user has taken `count` bytes of text, so there is room again.
+    pub fn freed(&mut self, count: u32)
+        ensures { spec.Becomes self.old self.new (spec.Frees count) }
+    {
+        let window = self.receive_window.saturating_add(count);
+        self.receive_window = if window < LARGEST_WINDOW { window } else { LARGEST_WINDOW };
+    }
+
+    /// The window for the header of a segment with SYN, or without.
+    pub fn window(&self, syn: bool) -> u16
+        ensures { spec.Tells self.now syn result }
+    {
+        let scale = if syn { 0 } else { self.terms.receive_scale as u32 % 16 };
+        let window = self.receive_window >> scale;
+        if window < 65535 { window as u16 } else { 65535 }
+    }
+
+    /// The header of a reply, if it is sent now. `NoReply` gives an ACK.
+    pub fn control(&self, reply: Reply) -> Control
+        ensures { result ≡ spec.control self.now reply }
+    {
+        let mut control =
+            Control { sequence: self.next, acknowledgment: self.expected, syn: false, ack: true, rst: false };
+        match reply {
+            Reply::Syn => {
+                control.sequence = self.unacked;
+                control.acknowledgment = 0;
+                control.syn = true;
+                control.ack = false;
+            }
+            Reply::SynAck => {
+                control.sequence = self.unacked;
+                control.syn = true;
+            }
+            Reply::Reset(sequence) => {
+                control.sequence = sequence;
+                control.acknowledgment = 0;
+                control.ack = false;
+                control.rst = true;
+            }
+            Reply::ResetAck(acknowledgment) => {
+                control.sequence = 0;
+                control.acknowledgment = acknowledgment;
+                control.rst = true;
+            }
+            _ => {}
+        }
+        control
+    }
+
+    /// A segment with `len` bytes of text arrives.
+    pub fn arrives(&mut self, header: &Header, len: u32) -> Outcome
+        requires { len ≤ spec.longest_text }
+        ensures { spec.Arrives self.old header.now len self.new result }
+    {
+        if let State::Established = self.state
+            && header.sequence == self.expected
+            && len <= self.receive_window
+            && header.acknowledgment.wrapping_sub(self.unacked) <= self.next.wrapping_sub(self.unacked)
+            && header.sequence.wrapping_sub(self.updated_at) < 2147483648
+            && header.ack
+            && !(header.syn || header.fin || header.rst)
+            && header.options.is_some()
+        {
+            return self.in_order(header, len);
+        }
+        self.any_other(header, len)
+    }
+
+    /// What most segments are: the next text, an ACK or both, in ESTABLISHED.
+    #[inline(always)]
+    fn in_order(&mut self, header: &Header, len: u32) -> Outcome
+        requires { parts.IsNext self.old header.now len }
+        ensures { spec.Arrives self.old header.now len self.new result }
+    {
+        let acked = header.acknowledgment.wrapping_sub(self.unacked);
+        self.unacked = header.acknowledgment;
+        self.expected = self.expected.wrapping_add(len);
+        self.receive_window -= len;
+        self.updated_at = header.sequence;
+        // The scale is at most 14.
+        let window = (header.window as u32) << (self.terms.send_scale as u32 % 16);
+        self.send_window = window;
+        if self.max_send_window < window {
+            self.max_send_window = window;
+        }
+        let mut out = only(false, if len == 0 { Reply::NoReply } else { Reply::Later });
+        out.acked = acked;
+        out.part.keep = len;
+        out
+    }
+
+    fn any_other(&mut self, header: &Header, len: u32) -> Outcome
+        requires { len ≤ spec.longest_text }
+        ensures { spec.Arrives self.old header.now len self.new result }
+    {
+        match self.state {
+            State::Closed => only(false, refuse(header, len)),
+            State::SynSent => self.answered(header, len),
+            _ => self.synchronized(header, len),
+        }
+    }
+
+    /// 3.10.7.3: a segment arrives in SYN-SENT.
+    fn answered(&mut self, header: &Header, len: u32) -> Outcome
+        requires { (len ≤ spec.longest_text) × (self.old.state ≡ types.state-State.SynSent) }
+        ensures { spec.Arrives self.old header.now len self.new result }
+    {
+        if header.ack && header.acknowledgment != self.next {
+            return only(false, refuse(header, len));
+        }
+        if header.rst {
+            if header.ack {
+                self.state = State::Closed;
+                return closes(true, Reply::NoReply);
+            }
+            return only(false, Reply::NoReply);
+        }
+        if !header.syn {
+            return only(false, Reply::NoReply);
+        }
+        let Some(options) = &header.options else {
+            let reply = refuse(header, len);
+            if header.ack {
+                self.state = State::Closed;
+                return closes(true, reply);
+            }
+            return only(false, reply);
+        };
+        self.synchronize(header, options);
+        let mut out = only(false, Reply::SynAck);
+        if header.ack {
+            out.reply = Reply::Ack;
+            out.connected = true;
+        }
+        out
+    }
+
+    /// The peer's SYN.
+    fn synchronize(&mut self, header: &Header, options: &Options)
+        ensures { parts.Synchronizes self.old header.now options.now self.new }
+    {
+        self.updated_at = header.sequence;
+        self.expected = header.sequence.wrapping_add(1);
+        self.send_window = header.window as u32;
+        self.max_send_window = header.window as u32;
+        self.terms = agree(self.terms, options);
+        if header.ack {
+            self.unacked = self.next;
+            self.syn_acked = true;
+            self.state = State::Established;
+        } else {
+            self.state = State::SynReceived;
+        }
+    }
+
+    /// 3.10.7.4, up to the fifth check: a segment arrives in any later state.
+    fn synchronized(&mut self, header: &Header, len: u32) -> Outcome
+        requires { (len ≤ spec.longest_text) × (spec.is_synchronized self.old.state ≡ true) }
+        ensures { spec.Arrives self.old header.now len self.new result }
+    {
+        let size = len + header.syn as u32 + header.fin as u32;
+        if !is_acceptable(self.expected, self.receive_window, header.sequence, size) {
+            let again = header.fin && !header.rst && is_time_wait(self.state);
+            return only(again, unacceptable_reply(header, size));
+        }
+        if header.rst || header.options.is_none() {
+            if header.sequence != self.expected {
+                return only(false, Reply::Challenge);
+            }
+            let told = is_told(self.state);
+            self.state = State::Closed;
+            return closes(told, if header.rst { Reply::NoReply } else { Reply::Reset(self.next) });
+        }
+        if header.syn {
+            return only(false, Reply::Challenge);
+        }
+        if !header.ack {
+            return only(false, Reply::NoReply);
+        }
+        if let State::SynReceived = self.state {
+            if header.acknowledgment != self.next {
+                return only(false, Reply::Reset(header.acknowledgment));
+            }
+        } else if !self.is_ack_acceptable(header.acknowledgment) {
+            return only(false, Reply::Challenge);
+        }
+        self.proceed(header, len)
+    }
+
+    /// RFC 5961, 5.
+    fn is_ack_acceptable(&self, ack: u32) -> bool
+        ensures { parts.ChecksAck self.now ack result }
+    {
+        let in_flight = self.next.wrapping_sub(self.unacked);
+        self.next.wrapping_sub(ack) <= in_flight.wrapping_add(self.max_send_window)
+    }
+
+    /// 3.10.7.4 from the fifth check on, for a segment that passes all before and has a good ACK.
+    fn proceed(&mut self, header: &Header, len: u32) -> Outcome
+        requires { len ≤ spec.longest_text }
+        ensures { parts.Proceeds self.old header.now len self.new result }
+    {
+        let was_open = is_open(self.state);
+        let waited = is_time_wait(self.state);
+        let (bytes, current) = self.acknowledge(header.acknowledgment);
+        self.update_window(header.sequence, header.window, current);
+        let mut out = only(false, Reply::NoReply);
+        out.acked = bytes;
+        if let State::Closed = self.state {
+            out.closed = true;
+            return out;
+        }
+        out.connected = !was_open;
+        if is_receiving(self.state) {
+            let (part, reply, fin) = self.receive(header, len);
+            out.part = part;
+            out.reply = reply;
+            out.peer_closed = fin;
+        } else if len != 0 || header.fin {
+            out.reply = Reply::Ack;
+        }
+        out.time_wait = is_time_wait(self.state) && (header.fin || !waited);
+        out
+    }
+
+    /// The ACK. Returns how many bytes of text are newly acknowledged, and whether the ACK isn't older than
+    /// those before it.
+    fn acknowledge(&mut self, ack: u32) -> (u32, bool)
+        ensures { parts.Acknowledges self.old ack self.new result.0 result.1 }
+    {
+        let Some(count) = acked(self.unacked, self.next, ack) else {
+            return (0, ack == self.unacked);
+        };
+        let syn = !self.syn_acked;
+        let fin = self.fin_sent && ack == self.next;
+        self.unacked = ack;
+        self.syn_acked = true;
+        self.state = after_ack(self.state, fin);
+        (count.wrapping_sub(syn as u32).wrapping_sub(fin as u32), true)
+    }
+
+    /// The window of a segment, if it is newer than the one that we have.
+    fn update_window(&mut self, sequence: u32, window: u16, current: bool)
+        ensures { parts.UpdatesWindow self.old sequence window current self.new }
+    {
+        if sequence.wrapping_sub(self.updated_at) >= 2147483648 {
+            return;
+        }
+        self.updated_at = sequence;
+        if current {
+            // The scale is at most 14.
+            let window = (window as u32) << (self.terms.send_scale as u32 % 16);
+            self.send_window = window;
+            if self.max_send_window < window {
+                self.max_send_window = window;
+            }
+        }
+    }
+
+    /// The text and the FIN. Returns also whether the FIN counts.
+    fn receive(&mut self, header: &Header, len: u32) -> (Part, Reply, bool)
+        requires { (len ≤ spec.longest_text) × (spec.is_receiving self.old.state ≡ true) }
+        ensures { parts.Receives self.old header.now len self.new result.0 result.1 result.2 }
+    {
+        let part = part(self.expected, self.receive_window, header.sequence, len);
+        let whole = part.at == 0 && part.skip.wrapping_add(part.keep) == len;
+        let taken = if part.at == 0 { part.keep } else { 0 };
+        let fin = header.fin && whole && taken < self.receive_window;
+        let advance = taken.wrapping_add(fin as u32);
+        self.expected = self.expected.wrapping_add(advance);
+        self.receive_window = self.receive_window.wrapping_sub(advance);
+        if fin {
+            self.state = after_fin(self.state);
+        }
+        let reply = if len == 0 && !header.fin {
+            Reply::NoReply
+        } else if whole && taken != 0 && !header.fin {
+            Reply::Later
+        } else {
+            Reply::Ack
+        };
+        (part, reply, fin)
+    }
+}
+
+fn unacceptable_reply(header: &Header, size: u32) -> Reply
+    ensures { result ≡ spec.unacceptable_reply_of header.now.rst header.now.syn size }
+{
+    if header.rst {
+        Reply::NoReply
+    } else if !header.syn && size != 0 {
+        Reply::Ack
+    } else {
+        Reply::Challenge
+    }
+}
+
+#[inline(always)]
+fn is_time_wait(state: State) -> bool
+    ensures { result ≡ spec.is_time_wait state }
+{
+    matches!(state, State::TimeWait)
+}
+
+#[inline(always)]
+fn is_told(state: State) -> bool
+    ensures { result ≡ spec.is_told state }
+{
+    !matches!(state, State::Closing | State::LastAck | State::TimeWait | State::Closed)
+}
+
+#[inline(always)]
+fn is_open(state: State) -> bool
+    ensures { result ≡ spec.is_open state }
+{
+    !matches!(state, State::SynSent | State::SynReceived | State::Closed)
+}
+
+#[inline(always)]
+fn is_receiving(state: State) -> bool
+    ensures { result ≡ spec.is_receiving state }
+{
+    matches!(state, State::Established | State::FinWait1 | State::FinWait2)
+}
+
+#[inline(always)]
+fn after_ack(state: State, ours: bool) -> State
+    ensures { result ≡ spec.after_ack state ours }
+{
+    match state {
+        State::SynReceived => State::Established,
+        State::FinWait1 if ours => State::FinWait2,
+        State::Closing if ours => State::TimeWait,
+        State::LastAck if ours => State::Closed,
+        _ => state,
+    }
+}
+
+#[inline(always)]
+fn after_fin(state: State) -> State
+    ensures { result ≡ spec.after_fin state }
+{
+    match state {
+        State::Established => State::CloseWait,
+        State::FinWait1 => State::Closing,
+        State::FinWait2 => State::TimeWait,
+        _ => state,
+    }
+}

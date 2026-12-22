@@ -5,3 +5,4 @@ pub mod Receive
 pub mod Ring
 pub mod Send
 pub mod Seq
+pub mod State

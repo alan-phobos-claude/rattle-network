@@ -4,7 +4,7 @@ A formally verified, high-performance TCP/UDP network stack for IPv4 and IPv6, w
 [Rattle](https://github.com/anthropics/rattle).
 
 Status: the first crate, [`wire`](wire/README.md), has proved IPv4, IPv6, UDP and TCP headers and their checksums.
-`tcp` has proved sequence numbers and send and receive buffers so far. See [PLAN.md](PLAN.md) for the rest.
+`tcp` has proved sequence numbers, send and receive buffers and the connection states so far. See [PLAN.md](PLAN.md) for the rest.
 
 ## Building
 

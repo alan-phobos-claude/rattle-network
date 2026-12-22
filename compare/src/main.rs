@@ -7,6 +7,7 @@
 
 mod buffers;
 mod smoltcp_checksum;
+mod state;
 mod tcp;
 mod transport;
 
@@ -253,10 +254,12 @@ fn main() {
         transport::test();
         tcp::test();
         buffers::test();
+        state::test();
     }
     if what.as_deref() != Some("test") {
         bench();
         transport::bench();
         tcp::bench();
+        state::bench();
     }
 }
