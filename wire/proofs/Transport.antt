@@ -8,13 +8,13 @@ mod Transport ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleGenerated.Prelude use inl, inr
 from Rattle.wire.crate.needs use
-    ipv6-emit-returns-goal, pseudo-pseudo_sum-returns-goal, pseudo-segment_sum-returns-goal, udp-emit-returns-goal
+    ipv6-emit-returns-goal, pseudo-pseudo_total-returns-goal, pseudo-segment_sum-returns-goal, udp-emit-returns-goal
 from Rattle.wire.specs.Checksum use ones_add, ones_sum
-from Rattle.wire.specs.Lemmas.Checksum use Bytes, Bytes-append, Bytes-each
+from Rattle.wire.specs.Lemmas.Checksum use Bytes, Bytes-each, norm
 from Rattle.wire.specs.Ipv6 use before_addresses
 from Rattle.wire.specs.Lemmas.Ipv6 use written
-from Rattle.wire.specs.Lemmas.Pseudo use InRange, ones_sum-append, pseudo_header-Bytes, pseudo_header-even, pseudo_sum-v6, segment_sum-parts, three-parts
-from Rattle.wire.specs.Lemmas.Udp use Fits, emit-sum
+from Rattle.wire.specs.Lemmas.Pseudo use InRange, pseudo-words-v4, pseudo-words-v6, segment-total
+from Rattle.wire.specs.Lemmas.Udp use Fits, emit-total
 from Rattle.wire.specs.Pseudo use pseudo_header
 from Rattle.wire.specs.Udp use before_checksum, datagram_checksum
 from Rattle.wire.types use V4, V6, pseudo-Addresses as Addresses
@@ -34,46 +34,48 @@ known_range (V6 s d) _ six =
     let h = six s d refl in
     (h.0, h.1.1.0, Bytes-each s h.1.0, Bytes-each d h.1.1.1)
 
-pub pseudo-pseudo_sum-returns {𝓁} : pseudo-pseudo_sum-returns-goal {𝓁}
-pseudo-pseudo_sum-returns known = elim known.match-addresses.branch [
-  | inl way ↦ rw (way.in-V4.is) grind
-  | inr way ↦ rw (way.in-V6.is) (
-      way.value-is ∙ way.add.ensures.value
-      ∙ (λ i. ones_add (way.sum-in-V6-3.ensures.value i) (way.add-rest.ensures.value i))
-      ∙ (λ i. ones_add (ones_sum way.in-V6.field-0) (ones_add (way.sum-in-V6.ensures.value i) (way.sum-in-V6-2.ensures.value i)))
-      ∙ pseudo_sum-v6 way.in-V6.field-0 way.in-V6.field-1 known.args.protocol known.args.len
-          known.element-value.value known.element-value-2.value
-          (way.ranges-source.source-length, way.ranges-destination.destination-length,
-           Bytes-each way.in-V6.field-0 way.ranges-source.source-items,
-           Bytes-each way.in-V6.field-1 way.ranges-destination.destination-items)
-          known.ranges.protocol known.ranges.len grind_qf grind_qf)
+pub pseudo-pseudo_total-returns {𝓁} : pseudo-pseudo_total-returns-goal {𝓁}
+pseudo-pseudo_total-returns known = elim known.match-addresses.branch [
+  | inl way ↦
+      rw (way.in-V4.is, way.both-is, way.both.is)
+        ( omega (way.ranges-source.source, way.ranges-destination.destination, known.ranges.protocol, known.ranges.len)
+        , pseudo-words-v4 way.in-V4.field-0 way.in-V4.field-1 known.args.protocol known.args.len )
+  | inr way ↦
+      let s = way.address_total.ensures.value in
+      let d = way.address_total-in-V6.ensures.value in
+      rw (way.in-V6.is, way.both-is, way.both.is)
+        ( omega (s.0, d.0, known.ranges.protocol, known.ranges.len)
+        , pseudo-words-v6 way.in-V6.field-0 way.in-V6.field-1 known.args.protocol known.args.len _ _
+            way.ranges-source.source-length way.ranges-destination.destination-length s.1 d.1 )
 ]
 
 pub pseudo-segment_sum-returns {𝓁} : pseudo-segment_sum-returns-goal {𝓁}
 pseudo-segment_sum-returns known =
-    known.add.ensures.value
-    ∙ ap₂ ones_add (known.pseudo_sum.ensures.value) (known.sum.ensures.value)
-    ∙ segment_sum-parts known.args.addresses.now known.args.protocol known.len.result known.args.segment.now
-        (known_range known.args.addresses.now known.ranges.addresses-variants.V4 known.ranges.addresses-variants.V6) known.ranges.protocol (omega (known.requires, known.len.ensures.value))
-        (Bytes-each known.args.segment.now known.ranges.segment-items)
-    ∙ ap (λ n. ones_sum (pseudo_header known.args.addresses.now known.args.protocol n ++ known.args.segment.now)) known.len.ensures.value
+    let a = known.args.addresses.now in
+    let segment = known.args.segment.now in
+    known.fold.ensures.value
+    ∙ (λ i. norm (known.pseudo_total.result + known.sum.ensures.value i))
+    ∙ segment-total a known.args.protocol known.len.result known.pseudo_total.result segment
+        (known_range a known.ranges.addresses-variants.V4 known.ranges.addresses-variants.V6) known.ranges.protocol
+        (omega (known.requires, known.len.ensures.value)) (Bytes-each segment known.ranges.segment-items)
+        known.pseudo_total.ensures.value.1
+    ∙ ap (λ n. ones_sum (pseudo_header a known.args.protocol n ++ segment)) known.len.ensures.value
 
 pub udp-emit-returns {𝓁} : udp-emit-returns-goal {𝓁}
-udp-emit-returns known =
+udp-emit-returns known payload bytes e sum =
     let a = known.args.addresses.now in
     let h = known.args.header.now in
-    let payload = known.args.payload.now in
     let fits : Fits h = record {
       source_port = known.ranges.header-source_port;
       destination_port = known.ranges.header-destination_port;
       len = known.ranges.header-len;
     } in
-    let header : known.sum.result ≡ ones_sum (before_checksum h ++ [ 0, 0 ]) = grind_qf in
-    let all : known.add.result ≡ ones_sum (pseudo_header a 17 h.len ++ before_checksum h ++ 0 ∷ 0 ∷ payload) =
-      known.add.ensures.value
-      ∙ ap₂ ones_add (known.add-front.ensures.value ∙ ap₂ ones_add known.pseudo_sum.ensures.value header) known.sum-2.ensures.value
-      ∙ emit-sum a h payload (known_range a known.ranges.addresses-variants.V4 known.ranges.addresses-variants.V6)
-          fits (Bytes-each payload known.ranges.payload-items) in
+    let all : known.fold.result ≡ ones_sum (pseudo_header a 17 h.len ++ before_checksum h ++ 0 ∷ 0 ∷ payload) =
+      known.fold.ensures.value
+      ∙ ap norm (known.total.is ∙ (λ i. known.pseudo_total.result + h.source_port + h.destination_port + h.len + sym sum i))
+      ∙ emit-total a h payload known.pseudo_total.result
+          (known_range a known.ranges.addresses-variants.V4 known.ranges.addresses-variants.V6) fits bytes
+          known.pseudo_total.ensures.value.1 in
     let is_sent : known.if-computed-eq0.sent ≡ datagram_checksum a h payload =
       elim known.if-computed-eq0.branch [
         | inl way ↦ way.sent-is ∙ grind_qf

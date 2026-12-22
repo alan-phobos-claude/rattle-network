@@ -1,0 +1,168 @@
+-- SPDX-License-Identifier: MIT
+
+-- The checksum's sums in the lanes of a vector.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.Simd use HasBytes, u64
+from Rattle.wire.specs.Lemmas.Checksum use
+    Bytes, Bytes-back, Bytes-front, little_sum, little_sum32, little_sum32-bound, norm, words-step
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use
+    drop, drop-drop, drop_of_length-le, get_or, length, length-drop, length-take_of_le, replicate, take, take-append-drop, take_of_length-le
+from std.List use List, [], append_assoc, foldl, zip_with, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub total : List ℕ → ℕ
+total [] = 0
+total (lane ∷ rest) = lane + total rest
+
+-- A 64-bit word's bytes, as two 32-bit words.
+word-sum : (w : ℕ) (rest : List ℕ) → w < 18446744073709551616
+    → little_sum32 (little_endian 8 w ++ rest) ≡ w % 4294967296 + w / 4294967296 + little_sum32 rest
+word-sum w rest h = omega
+
+-- A list of 32 bytes is the bytes of its four words.
+four_words : (a b c d : ℕ) (bytes : List ℕ) → length bytes ≡ 32 → HasBytes 8 4 (a ∷ b ∷ c ∷ d ∷ []) bytes
+    → little_endian 8 a ++ (little_endian 8 b ++ (little_endian 8 c ++ (little_endian 8 d ++ []))) ≡ bytes
+four_words a b c d bytes size has =
+    let cut : (n m : ℕ) → n + 8 ≡ m → take 8 (drop n bytes) ++ drop m bytes ≡ drop n bytes =
+      λ n m e. ap (λ k. take 8 (drop n bytes) ++ drop k bytes) (sym e)
+        ∙ ap (λ (rest : List ℕ). take 8 (drop n bytes) ++ rest) (sym (drop-drop 8 n bytes))
+        ∙ take-append-drop 8 (drop n bytes) in
+    let end : drop 32 bytes ≡ [] = drop_of_length-le bytes {i = 32} (omega size) in
+    let h0 : take 8 (drop 0 bytes) ≡ little_endian 8 a = has 0 omega in
+    let h1 : take 8 (drop 8 bytes) ≡ little_endian 8 b = has 1 omega in
+    let h2 : take 8 (drop 16 bytes) ≡ little_endian 8 c = has 2 omega in
+    let h3 : take 8 (drop 24 bytes) ≡ little_endian 8 d = has 3 omega in
+    λ i. (joined h0 (joined h1 (joined h2 (joined h3 (sym end) ∙ cut 24 32 refl) ∙ cut 16 24 refl)
+      ∙ cut 8 16 refl) ∙ cut 0 8 refl) i
+  where
+    joined : {x y v w : List ℕ} → x ≡ y → v ≡ w → y ++ v ≡ x ++ w
+    joined p q = ap₂ (λ (s t : List ℕ). s ++ t) (sym p) q
+
+abbrev pub Below : (limit : ℕ) → List ℕ → Type 0
+Below limit words = (i : ℕ) → i < 4 → get_or words i 0 < limit
+
+abbrev lane_sum : ℕ → ℕ → ℕ
+lane_sum t w = t + w % 4294967296 + w / 4294967296
+
+lane : (t w : ℕ) → t + 2 ^ 35 ≤ 2 ^ 64 → w < 18446744073709551616
+    → u64.add (u64.add t (u64.and w 4294967295)) (u64.shr w 32) ≡ lane_sum t w
+lane t w room below = grind (bit_and-two-pow-sub-one 32 w)
+
+added4 : (t0 t1 t2 t3 a b c d : ℕ) (bytes : List ℕ)
+    → length bytes ≡ 32
+    → Below 18446744073709551616 (a ∷ b ∷ c ∷ d ∷ [])
+    → HasBytes 8 4 (a ∷ b ∷ c ∷ d ∷ []) bytes
+    → total (t0 ∷ t1 ∷ t2 ∷ t3 ∷ []) + 2 ^ 35 ≤ 2 ^ 64
+    → total (lane_sum t0 a ∷ lane_sum t1 b ∷ lane_sum t2 c ∷ lane_sum t3 d ∷ [])
+      ≡ total (t0 ∷ t1 ∷ t2 ∷ t3 ∷ []) + little_sum32 bytes
+added4 t0 t1 t2 t3 a b c d bytes size below has room =
+    let sum : little_sum32 bytes ≡ a % 4294967296 + a / 4294967296 + (b % 4294967296 + b / 4294967296
+        + (c % 4294967296 + c / 4294967296 + (d % 4294967296 + d / 4294967296 + 0))) =
+      sym (ap little_sum32 (four_words a b c d bytes size has))
+      ∙ word-sum a (little_endian 8 b ++ (little_endian 8 c ++ (little_endian 8 d ++ []))) (below 0 omega)
+      ∙ ap (λ n. a % 4294967296 + a / 4294967296 + n) (word-sum b (little_endian 8 c ++ (little_endian 8 d ++ [])) (below 1 omega)
+        ∙ ap (λ n. b % 4294967296 + b / 4294967296 + n) (word-sum c (little_endian 8 d ++ []) (below 2 omega)
+          ∙ ap (λ n. c % 4294967296 + c / 4294967296 + n) (word-sum d [] (below 3 omega)))) in
+    omega sum
+
+four : (l : List ℕ) → length l ≡ 4 → (a : ℕ) × (b : ℕ) × (c : ℕ) × (d : ℕ) × (l ≡ a ∷ b ∷ c ∷ d ∷ [])
+four [] h = absurd (omega h)
+four (_ ∷ []) h = absurd (omega h)
+four (_ ∷ _ ∷ []) h = absurd (omega h)
+four (_ ∷ _ ∷ _ ∷ []) h = absurd (omega h)
+four (a ∷ b ∷ c ∷ d ∷ []) h = (a, b, c, d, refl)
+four (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) h = absurd (omega h)
+
+-- What `add_words` promises, from the contracts of the operations that it calls.
+abbrev pub Added : (totals words bytes : List ℕ) → Type 0
+Added totals words bytes =
+    Below 18446744073709551616 words
+    → HasBytes 8 4 words bytes
+    → total totals + 2 ^ 35 ≤ 2 ^ 64
+    → let low = zip_with u64.and words (replicate 4 4294967295) in
+      let high = zip_with u64.shr words (replicate 4 32) in
+      total (zip_with u64.add (zip_with u64.add totals low) high) ≡ total totals + little_sum32 bytes
+
+pub added : (totals words bytes : List ℕ) → length totals ≡ 4 → length words ≡ 4 → length bytes ≡ 32
+    → Added totals words bytes
+unfolding replicate zip_with
+added totals words bytes t w size =
+    let (t0, t1, t2, t3, is_totals) = four totals t in
+    let (a, b, c, d, is_words) = four words w in
+    subst (λ ts. Added ts words bytes) (sym is_totals)
+      (subst (λ ws. Added (t0 ∷ t1 ∷ t2 ∷ t3 ∷ []) ws bytes) (sym is_words) (λ below has room.
+        (λ i. lane t0 a omega (below 0 omega) i + (lane t1 b omega (below 1 omega) i
+          + (lane t2 c omega (below 2 omega) i + (lane t3 d omega (below 3 omega) i + 0))))
+        ∙ added4 t0 t1 t2 t3 a b c d bytes size below has room))
+
+-- The step of the loop over blocks, by the contracts of `split_at` and `add_words`.
+pub block-step : (even odd : ℕ) (rest : List ℕ) → 64 ≤ length rest
+    → let first = take 32 (take 64 rest) in
+      let second = drop 32 (take 64 rest) in
+      norm (even + little_sum32 first + (odd + little_sum32 second) + little_sum (drop 64 rest))
+      ≡ norm (even + odd + little_sum rest)
+block-step even odd rest long =
+    let first : List ℕ = take 32 (take 64 rest) in
+    let second : List ℕ = drop 32 (take 64 rest) in
+    let size : length (take 64 rest) ≡ 64 = length-take_of_le 64 rest long in
+    let one : length first ≡ 32 = length-take_of_le 32 (take 64 rest) (omega size) in
+    let other : length second ≡ 32 = omega (length-drop 32 (take 64 rest), size) in
+    ap norm (let e : even + little_sum32 first + (odd + little_sum32 second) + little_sum (drop 64 rest)
+        ≡ even + odd + little_sum32 first + little_sum32 second + little_sum (drop 64 rest) = omega in e)
+    ∙ words-step (even + odd + little_sum32 first) second (drop 64 rest) (omega other)
+    ∙ words-step (even + odd) first (second ++ drop 64 rest) (omega one)
+    ∙ ap (λ l. norm (even + odd + little_sum l))
+        (sym (append_assoc first second (drop 64 rest))
+        ∙ ap (λ (l : List ℕ). l ++ drop 64 rest) (take-append-drop 32 (take 64 rest))
+        ∙ take-append-drop 64 rest)
+
+-- The end of that loop: `(even + odd).reduce_sum()`.
+pub reduced : (even odd : List ℕ) → length even ≡ 4 → length odd ≡ 4 → total even + total odd < 2 ^ 64
+    → foldl u64.add 0 (zip_with u64.add even odd) ≡ total even + total odd
+unfolding zip_with
+reduced even odd e o =
+    let (a, b, c, d, is_even) = four even e in
+    let (w, x, y, z, is_odd) = four odd o in
+    subst (λ l. total l + total odd < 2 ^ 64 → foldl u64.add 0 (zip_with u64.add l odd) ≡ total l + total odd) (sym is_even)
+      (subst (λ l. total (a ∷ b ∷ c ∷ d ∷ []) + total l < 2 ^ 64
+          → foldl u64.add 0 (zip_with u64.add (a ∷ b ∷ c ∷ d ∷ []) l) ≡ total (a ∷ b ∷ c ∷ d ∷ []) + total l) (sym is_odd)
+        (closed a b c d w x y z))
+  where
+    closed : (a b c d w x y z : ℕ) → total (a ∷ b ∷ c ∷ d ∷ []) + total (w ∷ x ∷ y ∷ z ∷ []) < 2 ^ 64
+        → foldl u64.add 0 (zip_with u64.add (a ∷ b ∷ c ∷ d ∷ []) (w ∷ x ∷ y ∷ z ∷ []))
+          ≡ total (a ∷ b ∷ c ∷ d ∷ []) + total (w ∷ x ∷ y ∷ z ∷ [])
+    closed a b c d w x y z h = omega
+
+-- What the loop over blocks keeps, from the contracts of what it calls.
+pub block-kept : (even odd even' odd' : ℕ) (rest block first second after : List ℕ)
+    → 64 ≤ length rest
+    → Bytes rest
+    → block ≡ take 64 rest
+    → after ≡ drop 64 rest
+    → first ≡ take 32 block
+    → second ≡ drop 32 block
+    → even' ≡ even + little_sum32 (take 32 first)
+    → odd' ≡ odd + little_sum32 (take 32 second)
+    → (norm (even' + odd' + little_sum after) ≡ norm (even + odd + little_sum rest))
+      × (even' + odd' + length after * 1073741824 ≤ even + odd + length rest * 1073741824)
+block-kept even odd even' odd' rest block first second after long bytes is_block is_after is_first is_second e o =
+    let size : length block ≡ 64 = ap length is_block ∙ length-take_of_le 64 rest long in
+    let one : length first ≡ 32 = ap length is_first ∙ length-take_of_le 32 block (omega size) in
+    let other : length second ≡ 32 = omega (ap length is_second ∙ length-drop 32 block, size) in
+    let left : length after ≡ length rest - 64 = ap length is_after ∙ length-drop 64 rest in
+    let e1 : even' ≡ even + little_sum32 first = e ∙ ap (λ l. even + little_sum32 l) (take_of_length-le first {i = 32} (omega one)) in
+    let o1 : odd' ≡ odd + little_sum32 second = o ∙ ap (λ l. odd + little_sum32 l) (take_of_length-le second {i = 32} (omega other)) in
+    let in_block : Bytes block = subst Bytes (sym is_block)
+      (Bytes-front (take 64 rest) (drop 64 rest) (subst Bytes (sym (take-append-drop 64 rest)) bytes)) in
+    let halves : Bytes (take 32 block ++ drop 32 block) = subst Bytes (sym (take-append-drop 32 block)) in_block in
+    let low = little_sum32-bound first (subst Bytes (sym is_first) (Bytes-front (take 32 block) (drop 32 block) halves)) in
+    let high = little_sum32-bound second (subst Bytes (sym is_second) (Bytes-back (take 32 block) (drop 32 block) halves)) in
+    let first_is : first ≡ take 32 (take 64 rest) = is_first ∙ ap (λ (l : List ℕ). take 32 l) is_block in
+    let second_is : second ≡ drop 32 (take 64 rest) = is_second ∙ ap (λ (l : List ℕ). drop 32 l) is_block in
+    ( (λ i. norm (e1 i + o1 i + little_sum (is_after i)))
+      ∙ (λ i. norm (even + little_sum32 (first_is i) + (odd + little_sum32 (second_is i)) + little_sum (drop 64 rest)))
+      ∙ block-step even odd rest long
+    , omega (e1, o1, one, other, left, low, high))

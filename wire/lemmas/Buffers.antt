@@ -1,0 +1,88 @@
+-- SPDX-License-Identifier: MIT
+
+-- Writing bytes into a buffer, one part after the other.
+
+from Prim.Native.Nat use ℕ, min, suc, zero, ◌+◌, ◌≤◌
+from Rattle.wire.specs.Lemmas.Ipv6 use take-front
+from native.List use drop, drop-drop, length, length-append, length-take_of_le, take, take-append-drop, take-take
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- `part` is written at `at`, and `end` is where it ends. What is behind that stays.
+pub record Written (old new : List ℕ) (at end : ℕ) (part : List ℕ) : Type 0 where
+  pub end_is : end ≡ at + length part
+  pub holds : take end new ≡ take at old ++ part
+  pub behind : drop end new ≡ drop end old
+
+pub nothing_written : (bytes : List ℕ) (at : ℕ) → Written bytes bytes at at []
+nothing_written bytes at = record { end_is = omega; holds = sym (append-nil (take at bytes)); behind = refl }
+
+pub and_then : (a b c : List ℕ) (i j k : ℕ) (p q : List ℕ) → Written a b i j p → Written b c j k q → Written a c i k (p ++ q)
+and_then a b c i j k p q one two = record {
+  end_is = omega (one.end_is, two.end_is, length-append p q);
+  holds = two.holds ∙ ap (λ l. l ++ q) one.holds ∙ append_assoc (take i a) p q;
+  behind =
+    let past : j + length q ≡ k = omega two.end_is in
+    two.behind ∙ ap (λ n. drop n b) (sym past) ∙ sym (drop-drop (length q) j b) ∙ ap (drop (length q)) one.behind
+    ∙ drop-drop (length q) j a ∙ ap (λ n. drop n a) past;
+}
+
+take-past : (a b : List ℕ) (n m : ℕ) → m ≡ length a + n → take m (a ++ b) ≡ a ++ take n b
+take-past [] b n m is = ap (λ k. take k b) (omega is)
+take-past (x ∷ a) b n zero is = absurd (omega is)
+take-past (x ∷ a) b n (suc m) is = ap (λ l. x ∷ l) (take-past a b n m (omega is))
+
+drop-front : (a b : List ℕ) (n : ℕ) → length a ≡ n → drop n (a ++ b) ≡ b
+drop-front [] b n is = ap (λ k. drop k b) (sym is)
+drop-front (x ∷ a) b zero is = absurd (omega is)
+drop-front (x ∷ a) b (suc n) is = drop-front a b n (omega is)
+
+-- One slice of the buffer is overwritten.
+pub pushed : (old new x : List ℕ) (at n : ℕ) → at + n ≤ length old → length x ≡ n
+    → new ≡ (take at (take (at + n) old) ++ x) ++ drop (at + n) old → Written old new at (at + n) x
+pushed old new x at n room size is = record {
+  end_is = omega size;
+  holds = ap (take (at + n)) whole ∙ take-front (take at old ++ x) (drop (at + n) old) (at + n) front_length;
+  behind = ap (drop (at + n)) whole ∙ drop-front (take at old ++ x) (drop (at + n) old) (at + n) front_length;
+}
+  where
+    front : take at (take (at + n) old) ≡ take at old
+    front =
+        let least : min at (at + n) ≡ at = omega in take-take at (at + n) old ∙ ap (λ k. take k old) least
+    whole : new ≡ (take at old ++ x) ++ drop (at + n) old
+    whole = is ∙ ap (λ l. (l ++ x) ++ drop (at + n) old) front
+    front_length : length (take at old ++ x) ≡ at + n
+    front_length = omega (length-append (take at old) x, length-take_of_le at old (omega room), size)
+
+-- The fixed header and the options, one after the other.
+pub assembled : (old new fixed rest part : List ℕ) (len : ℕ) → length fixed ≡ 20 → new ≡ fixed ++ rest
+    → Written (drop 20 old) rest 0 (length part) part → len ≡ 20 + length part
+    → (take len new ≡ fixed ++ part) × (drop len new ≡ drop len old)
+assembled old new fixed rest part len is_fixed is_new w is_len =
+    ( ap (take len) is_new ∙ take-past fixed rest (length part) len (omega (is_len, is_fixed)) ∙ ap (λ l. fixed ++ l) w.holds
+    , ap (λ n. drop n new) is_len ∙ sym (drop-drop (length part) 20 new)
+      ∙ ap (drop (length part)) (ap (drop 20) is_new ∙ drop-front fixed rest 20 is_fixed)
+      ∙ w.behind ∙ drop-drop (length part) 20 old ∙ ap (λ n. drop n old) (sym is_len) )
+
+take-more : (l : List ℕ) (at n : ℕ) → take at l ++ take n (drop at l) ≡ take (at + n) l
+take-more l zero n = ap (λ k. take k l) (let e : n ≡ 0 + n = omega in e)
+take-more [] (suc at) n = nothing n ∙ ap (λ k. take k []) (let e : suc (at + n) ≡ suc at + n = omega in e)
+  where
+    nothing : (n : ℕ) → take {A = ℕ} n (drop (suc at) []) ≡ []
+    nothing zero = refl
+    nothing (suc n) = refl
+take-more (x ∷ l) (suc at) n =
+    ap (λ r. x ∷ r) (take-more l at n) ∙ ap (λ k. take k (x ∷ l)) (let e : suc (at + n) ≡ suc at + n = omega in e)
+
+-- A copy goes on by one block, `source` being all that is copied.
+pub copied-more : (old new source block : List ℕ) (at n : ℕ) → at + n ≤ length old → length block ≡ n
+    → take at old ≡ take at source → block ≡ take n (drop at source)
+    → new ≡ (take at (take (at + n) old) ++ block) ++ drop (at + n) old → take (at + n) new ≡ take (at + n) source
+copied-more old new source block at n room size before is_block is =
+    (pushed old new block at n room size is).holds ∙ ap₂ (λ (a b : List ℕ). a ++ b) before is_block ∙ take-more source at n
+
+-- What is left goes in at the end.
+pub copied-all : (old new source rest : List ℕ) (at : ℕ) → take at old ≡ take at source → rest ≡ drop at source
+    → new ≡ take at old ++ rest → new ≡ source
+copied-all old new source rest at before is_rest is =
+    is ∙ ap₂ (λ (a b : List ℕ). a ++ b) before is_rest ∙ take-append-drop at source

@@ -11,14 +11,14 @@ use smoltcp::wire::{IpAddress, Ipv4Address, Ipv6Address, Ipv6Packet, UdpPacket, 
 use std::ffi::c_void;
 use std::hint::black_box;
 use std::mem::transmute;
-use std::slice::from_raw_parts;
+use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 /// The source and the destination. An IPv4 address is in the first four bytes.
 pub type Pair = [[u8; 16]; 2];
 /// source_port, destination_port and len.
 type UdpFields = [u32; 3];
 type UdpParse = unsafe extern "C" fn(bool, *const Pair, *const u8, usize, *mut UdpFields) -> bool;
-type UdpEmit = unsafe extern "C" fn(bool, *const Pair, *const UdpFields, *const u8, usize, *mut [u8; 8]);
+type UdpEmit = unsafe extern "C" fn(bool, *const Pair, *const UdpFields, *const u8, usize, usize, *mut u8);
 /// traffic_class, flow_label, payload_len, next_header and hop_limit.
 type Ipv6Fields = [u32; 5];
 type Ipv6Parse = unsafe extern "C" fn(*const u8, usize, *mut Ipv6Fields, *mut Pair) -> bool;
@@ -46,10 +46,15 @@ impl Stack {
         let mut fields = [0; 3];
         unsafe { (self.udp_parse)(is_v6, pair, datagram.as_ptr(), datagram.len(), &mut fields) }.then_some(fields)
     }
-    fn udp_emit(&self, is_v6: bool, pair: &Pair, fields: &UdpFields, payload: &[u8]) -> [u8; 8] {
-        let mut header = [0; 8];
-        unsafe { (self.udp_emit)(is_v6, pair, fields, payload.as_ptr(), payload.len(), &mut header) };
-        header
+    /// Writes the datagram, with the payload in two parts, which meet at `split`.
+    fn udp_emit(&self, is_v6: bool, pair: &Pair, fields: &UdpFields, payload: &[u8], split: usize, packet: &mut [u8]) {
+        assert!(split <= payload.len() && packet.len() == 8 + payload.len());
+        unsafe { (self.udp_emit)(is_v6, pair, fields, payload.as_ptr(), payload.len(), split, packet.as_mut_ptr()) };
+    }
+    fn datagram(&self, is_v6: bool, pair: &Pair, fields: &UdpFields, payload: &[u8], split: usize) -> Vec<u8> {
+        let mut packet = vec![0; 8 + payload.len()];
+        self.udp_emit(is_v6, pair, fields, payload, split, &mut packet);
+        packet
     }
 }
 
@@ -84,19 +89,17 @@ unsafe extern "C" fn smoltcp_udp_parse(
     true
 }
 
-/// smoltcp's `emit` writes the payload too, so its time includes a copy of that.
+/// smoltcp copies the payload in one part.
 unsafe extern "C" fn smoltcp_udp_emit(
-    is_v6: bool, pair: *const Pair, fields: *const UdpFields, start: *const u8, len: usize, header: *mut [u8; 8],
+    is_v6: bool, pair: *const Pair, fields: *const UdpFields, start: *const u8, len: usize, _split: usize, packet: *mut u8,
 ) {
     let [source, destination] = addresses(is_v6, unsafe { &*pair });
-    let (f, payload) = unsafe { (&*fields, from_raw_parts(start, len)) };
-    let mut buffer = [0; 2048];
+    let (f, payload, packet) = unsafe { (&*fields, from_raw_parts(start, len), from_raw_parts_mut(packet, 8 + len)) };
     let repr = UdpRepr { src_port: f[0] as u16, dst_port: f[1] as u16 };
     repr.emit(
-        &mut UdpPacket::new_unchecked(&mut buffer[..8 + len]), &source, &destination, len,
+        &mut UdpPacket::new_unchecked(packet), &source, &destination, len,
         |to| to.copy_from_slice(payload), &ChecksumCapabilities::default(),
     );
-    unsafe { (*header).copy_from_slice(&buffer[..8]) };
 }
 
 /// `Ipv6Repr` has no traffic class or flow label, so both of these use `Ipv6Packet`.
@@ -197,9 +200,8 @@ fn same_udp(ours: &Stack, is_v6: bool, pair: &Pair, datagram: &[u8], counts: &mu
     }
     let Some(f) = a else { return };
     let payload = &datagram[8..f[2] as usize];
-    let header = ours.udp_emit(is_v6, pair, &f, payload);
-    assert_eq!(header, SMOLTCP.udp_emit(is_v6, pair, &f, payload), "{datagram:x?}");
-    let written = [&header[..], payload].concat();
+    let written = ours.datagram(is_v6, pair, &f, payload, counts.both_read as usize % (payload.len() + 1));
+    assert_eq!(written, SMOLTCP.datagram(is_v6, pair, &f, payload, 0), "{datagram:x?}");
     assert_ne!(written[6..8], [0, 0]);
     assert_eq!(sum_with_pseudo_header(is_v6, pair, 17, &written), 65535);
     assert_eq!(ours.udp_parse(is_v6, pair, &written), Some(f));
@@ -245,10 +247,10 @@ fn test_udp(ours: &Stack) {
     // A checksum that comes out as 0 has to be sent as all ones.
     for is_v6 in [false, true] {
         let pair = random_pair(&mut random);
-        let zeros = ours.udp_emit(is_v6, &pair, &[1, 2, 10], &[0, 0]);
-        let header = ours.udp_emit(is_v6, &pair, &[1, 2, 10], &zeros[6..8]);
-        assert_eq!(header[6..8], [0xff, 0xff]);
-        assert_eq!(ours.udp_parse(is_v6, &pair, &[&header[..], &zeros[6..8]].concat()), Some([1, 2, 10]));
+        let zeros = ours.datagram(is_v6, &pair, &[1, 2, 10], &[0, 0], 0);
+        let datagram = ours.datagram(is_v6, &pair, &[1, 2, 10], &zeros[6..8], 1);
+        assert_eq!(datagram[6..8], [0xff, 0xff]);
+        assert_eq!(ours.udp_parse(is_v6, &pair, &datagram), Some([1, 2, 10]));
     }
 }
 
@@ -327,14 +329,15 @@ pub fn bench() {
         let pair = random_pair(&mut random);
         let payload: Vec<u8> = (0..len).map(|_| random.next() as u8).collect();
         let fields = [1234, 53, 8 + len as u32];
-        let datagram = [&ours.udp_emit(is_v6, &pair, &fields, &payload)[..], &payload].concat();
+        let datagram = ours.datagram(is_v6, &pair, &fields, &payload, len);
+        let mut packet = datagram.clone();
         let version = if is_v6 { 6 } else { 4 };
         let took = |s: &Stack| time(50_000, || {
             black_box(black_box(s).udp_parse(is_v6, black_box(&pair), black_box(&datagram)));
         });
         line(format!("UDP/IPv{version} parse, {len}"), took(&ours), took(&SMOLTCP));
-        let took = |s: &Stack| time(50_000, || {
-            black_box(black_box(s).udp_emit(is_v6, black_box(&pair), &fields, black_box(&payload)));
+        let mut took = |s: &Stack| time(50_000, || {
+            black_box(s).udp_emit(is_v6, black_box(&pair), &fields, black_box(&payload), len, black_box(&mut packet));
         });
         line(format!("UDP/IPv{version} emit, {len}"), took(&ours), took(&SMOLTCP));
     }

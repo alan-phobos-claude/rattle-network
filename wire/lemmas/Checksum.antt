@@ -7,17 +7,13 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use little_endian
-from Rattle.wire.specs.Checksum use checksum, ones_add, ones_sum
+pub from Rattle.wire.specs.Checksum use Bytes
+from Rattle.wire.specs.Checksum use Joins, checksum, ones_add, ones_sum
 from native.List use drop, get_elem?, length, take
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
 from std.Option use some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-
--- Every element is a byte.
-abbrev pub Bytes : List ℕ → Type 0
-Bytes [] = Unit {0}
-Bytes (byte ∷ rest) = (byte < 256) × Bytes rest
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
 -- The plain sum of the big-endian 16-bit words, with no carry folded in.
 abbrev pub word_sum : List ℕ → ℕ
@@ -79,6 +75,17 @@ pub norm-same : (n k : ℕ) → (n ≡ 0 → k ≡ 0) → norm (n + 65535 * k) �
 norm-same zero k h = ap norm (let e : zero + 65535 * k ≡ zero = omega (h refl) in e)
 norm-same (suc n) k _ = norm-multiple (suc n) k omega
 
+pub norm-norm : (n : ℕ) → norm (norm n) ≡ norm n
+norm-norm n = norm-small (norm n) (norm-bound n)
+
+-- Two sums may each be replaced by one that folds to the same.
+pub norm-both : (a b c d : ℕ) → norm a ≡ norm c → norm b ≡ norm d → norm (a + b) ≡ norm (c + d)
+norm-both a b c d p q =
+    sym (norm-add a b) ∙ ap (λ x. norm (a + x)) q ∙ norm-add a d
+    ∙ ap norm (let e : a + d ≡ d + a = omega in e)
+    ∙ sym (norm-add d a) ∙ ap (λ x. norm (d + x)) p ∙ norm-add d c
+    ∙ ap norm (let e : d + c ≡ c + d = omega in e)
+
 -- ---- Sums in pieces
 
 -- A sum may be split anywhere but inside a word.
@@ -91,6 +98,14 @@ word_sum-append (high ∷ low ∷ front) back h = omega (word_sum-append front b
 pub Bytes-append : (front back : List ℕ) → Bytes front → Bytes back → Bytes (front ++ back)
 Bytes-append [] back _ h = h
 Bytes-append (x ∷ front) back h k = (h.0, Bytes-append front back h.1 k)
+
+pub Bytes-front : (front back : List ℕ) → Bytes (front ++ back) → Bytes front
+Bytes-front [] back _ = tt
+Bytes-front (x ∷ front) back h = (h.0, Bytes-front front back h.1)
+
+pub Bytes-back : (front back : List ℕ) → Bytes (front ++ back) → Bytes back
+Bytes-back [] back h = h
+Bytes-back (x ∷ front) back h = Bytes-back front back h.1
 
 -- ---- Filling in a checksum
 
@@ -162,13 +177,109 @@ ones_sum-swapped bytes h =
     ∙ sym (norm-times (little_sum bytes))
     ∙ sym (norm-swap (norm (little_sum bytes)) (norm-bound (little_sum bytes)))
 
+-- ---- 32-bit words
+
+-- The plain sum of the little-endian 32-bit words, and of what is left as 16-bit ones.
+abbrev pub little_sum32 : List ℕ → ℕ
+little_sum32 [] = 0
+little_sum32 (a ∷ []) = a
+little_sum32 (a ∷ b ∷ []) = a + b * 256
+little_sum32 (a ∷ b ∷ c ∷ []) = a + b * 256 + c
+little_sum32 (a ∷ b ∷ c ∷ d ∷ rest) = a + b * 256 + c * 65536 + d * 16777216 + little_sum32 rest
+
+-- The sum of the upper halves of the 32-bit words.
+uppers : List ℕ → ℕ
+uppers [] = 0
+uppers (_ ∷ []) = 0
+uppers (_ ∷ _ ∷ []) = 0
+uppers (_ ∷ _ ∷ _ ∷ []) = 0
+uppers (_ ∷ _ ∷ c ∷ d ∷ rest) = c + d * 256 + uppers rest
+
+wide-narrow : (bytes : List ℕ) → little_sum32 bytes ≡ little_sum bytes + 65535 * uppers bytes
+unfolding uppers
+wide-narrow [] = refl
+wide-narrow (_ ∷ []) = omega
+wide-narrow (_ ∷ _ ∷ []) = omega
+wide-narrow (_ ∷ _ ∷ _ ∷ []) = omega
+wide-narrow (_ ∷ _ ∷ _ ∷ _ ∷ rest) = omega (wide-narrow rest)
+
+uppers-le : (bytes : List ℕ) → uppers bytes ≤ little_sum bytes
+unfolding uppers
+uppers-le [] = omega
+uppers-le (_ ∷ []) = omega
+uppers-le (_ ∷ _ ∷ []) = omega
+uppers-le (_ ∷ _ ∷ _ ∷ []) = omega
+uppers-le (_ ∷ _ ∷ _ ∷ _ ∷ rest) = omega (uppers-le rest)
+
+pub little_sum-append : (front back : List ℕ) → length front % 2 ≡ 0
+    → little_sum (front ++ back) ≡ little_sum front + little_sum back
+little_sum-append [] back _ = omega
+little_sum-append (_ ∷ []) back h = absurd (omega h)
+little_sum-append (low ∷ high ∷ front) back h = omega (little_sum-append front back (omega h))
+
+-- The step of a loop that moves a part of what is left into its total, as 32-bit words.
+pub words-step : (total : ℕ) (front back : List ℕ) → length front % 2 ≡ 0
+    → norm (total + little_sum32 front + little_sum back) ≡ norm (total + little_sum (front ++ back))
+words-step total front back even =
+    let whole : total + little_sum32 front + little_sum back
+        ≡ total + little_sum (front ++ back) + 65535 * uppers front =
+      omega (wide-narrow front, little_sum-append front back even) in
+    ap norm whole
+    ∙ norm-same _ (uppers front) (λ none. omega (none, uppers-le front, little_sum-append front back even))
+
+-- A byte adds at most 2 ^ 30 to the total.
+pub little_sum32-bound : (bytes : List ℕ) → Bytes bytes → little_sum32 bytes ≤ length bytes * 1073741824
+little_sum32-bound [] _ = omega
+little_sum32-bound (a ∷ []) h = omega h.0
+little_sum32-bound (a ∷ b ∷ []) h = omega (h.0, h.1.0)
+little_sum32-bound (a ∷ b ∷ c ∷ []) h = omega (h.0, h.1.0, h.1.1.0)
+little_sum32-bound (a ∷ b ∷ c ∷ d ∷ rest) h =
+    omega (h.0, h.1.0, h.1.1.0, h.1.1.1.0, little_sum32-bound rest h.1.1.1.1)
+
+-- ---- Joining sums
+
+-- Behind an odd length, the high bytes of the second part's words are the low bytes of the whole's.
+word_sum-odd : (front back : List ℕ) → length front % 2 ≡ 1
+    → word_sum (front ++ back) ≡ word_sum front + little_sum back
+word_sum-odd [] back h = absurd (omega h)
+word_sum-odd (x ∷ []) back _ = one x back
+  where
+    shifted : (l : List ℕ) (x : ℕ) → word_sum (x ∷ l) ≡ x * 256 + little_sum l
+    shifted [] x = omega
+    shifted (a ∷ []) x = omega
+    shifted (a ∷ b ∷ l) x = omega (shifted l b)
+    one : (x : ℕ) (l : List ℕ) → word_sum (x ∷ l) ≡ word_sum (x ∷ []) + little_sum l
+    one x l = shifted l x
+word_sum-odd (high ∷ low ∷ front) back h = omega (word_sum-odd front back (omega h))
+
+swap-swap : (n : ℕ) → n ≤ 65535 → swap (swap n) ≡ n
+swap-swap n h = omega h
+
+joined-norm : (first second x y : ℕ) → first ≡ norm x → second ≡ norm y → ones_add first second ≡ norm (x + y)
+joined-norm first second x y p q =
+    ap₂ ones_add p q ∙ ones_add-norm (norm x) y (norm-bound x) ∙ norm-both (norm x) y x y (norm-norm x) refl
+
+pub joins-even : (first first_len second : ℕ) → first_len % 2 ≡ 0 → Joins first first_len second (ones_add first second)
+joins-even first first_len second even front back f b size one two =
+    joined-norm first second (word_sum front) (word_sum back) (sym one ∙ ones_sum-norm front f) (sym two ∙ ones_sum-norm back b)
+    ∙ ap norm (sym (word_sum-append front back (ap (λ n. n % 2) size ∙ even)))
+    ∙ sym (ones_sum-norm (front ++ back) (Bytes-append front back f b))
+
+pub joins-odd : (first first_len second : ℕ) → first_len % 2 ≢ 0 → Joins first first_len second (ones_add first (swap second))
+joins-odd first first_len second odd front back f b size one two =
+    joined-norm first (swap second) (word_sum front) (little_sum back) (sym one ∙ ones_sum-norm front f)
+      (ap swap (sym two ∙ ones_sum-swapped back b) ∙ swap-swap (norm (little_sum back)) (norm-bound (little_sum back)))
+    ∙ ap norm (sym (word_sum-odd front back (omega (size, odd))))
+    ∙ sym (ones_sum-norm (front ++ back) (Bytes-append front back f b))
+
 -- ---- The loop of `sum`
 
 -- The total and what is left have the norm of the whole. Each byte so far added at most 2 ^ 30 to the total.
-abbrev pub SumSoFar : (bytes rest : List ℕ) (total : ℕ) → Type 0
-SumSoFar bytes rest total =
-    (norm (total + little_sum rest) ≡ norm (little_sum bytes))
-    × (total + length rest * 1073741824 ≤ length bytes * 1073741824)
+-- `start` is from before `bytes`.
+abbrev pub SumSoFar : (start : ℕ) (bytes rest : List ℕ) (total : ℕ) → Type 0
+SumSoFar start bytes rest total =
+    (norm (total + little_sum rest) ≡ norm (start + little_sum bytes))
+    × (total + length rest * 1073741824 ≤ start + length bytes * 1073741824)
 
 -- What follows the loop: at most one 16-bit word, and at most one byte.
 pub pair-left : (rest pair after : List ℕ) (w : ℕ) → 2 ≤ length rest → length rest < 4

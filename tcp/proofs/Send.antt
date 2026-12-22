@@ -5,7 +5,7 @@ mod Send ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌+◌, ◌-◌, ◌%◌, ◌≤◌
 from Rattle.tcp.crate.needs use
-    send-impl-Send-acknowledge-free-requires-clause-sent-goal, send-impl-Send-copy-returns-goal,
+    send-impl-Send-acknowledge-free-requires-clause-sent-goal, send-impl-Send-copy-returns-clause-text-goal,
     send-impl-Send-free-returns-goal, send-impl-Send-segment-returns-goal, send-impl-Send-write-returns-goal
 from Rattle.tcp.specs.Lemmas.Send use acked-sent, accepts, carries, frees, frees-all
 from Rattle.tcp.specs.Ring use wrap
@@ -35,12 +35,12 @@ send-impl-Send-segment-returns known =
     known.requires.sound known.requires.here
     (rw (known.wrap-at.ensures.value, known.len.ensures.value) at known.parts.ensures.value)
 
-pub send-impl-Send-copy-returns {𝓁} : send-impl-Send-copy-returns-goal {𝓁}
-send-impl-Send-copy-returns known =
+pub send-impl-Send-copy-returns-clause-text {𝓁} : send-impl-Send-copy-returns-clause-text-goal {𝓁}
+send-impl-Send-copy-returns-clause-text known =
   rw known.end-out
-    (carries known.args.self.now known.args.ring.now known.args.offset (length known.args.out.old) known.borrow-get.new
+    (carries known.args.self.now known.args.ring.now known.args.offset (length known.args.out.old) known.borrow-get_and_sum.new
       known.requires.sound known.requires.here
-      (rw (known.wrap-at.ensures.value, known.len.ensures.value) at known.get.ensures.value))
+      (rw (known.wrap-at.ensures.value, known.len.ensures.value) at known.get_and_sum.ensures.copied))
 
 pub send-impl-Send-free-returns {𝓁} : send-impl-Send-free-returns-goal {𝓁}
 send-impl-Send-free-returns known =

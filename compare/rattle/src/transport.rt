@@ -2,7 +2,8 @@
 
 //! UDP and IPv6 by C's calling convention. An IPv4 address is in the first four of its 16 bytes.
 
-use core::slice::from_raw_parts;
+use crate::copy_parts;
+use core::slice::{from_raw_parts, from_raw_parts_mut};
 use wire::pseudo::Addresses;
 use wire::{ipv6, udp};
 
@@ -29,14 +30,18 @@ pub unsafe extern "C" fn rattle_udp_parse(
     }
 }
 
+/// Writes a datagram to `packet`. The payload is copied in two parts.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rattle_udp_emit(
-    is_v6: bool, addresses: *const [[u8; 16]; 2], fields: *const [u32; 3], start: *const u8, len: usize, header: *mut [u8; 8],
+    is_v6: bool, addresses: *const [[u8; 16]; 2], fields: *const [u32; 3], start: *const u8, len: usize, split: usize,
+    packet: *mut u8,
 ) {
     let addresses = unsafe { read_addresses(is_v6, addresses) };
     let f = unsafe { *fields };
     let h = udp::Header { source_port: f[0] as u16, destination_port: f[1] as u16, len: f[2] as u16 };
-    unsafe { *header = udp::emit(&addresses, &h, from_raw_parts(start, len)) };
+    let (packet, payload) = unsafe { (from_raw_parts_mut(packet, 8 + len), from_raw_parts(start, len)) };
+    let sum = copy_parts(&mut packet[8..], payload, split);
+    packet[..8].copy_from_slice(&udp::emit(&addresses, &h, sum));
 }
 
 /// The fields are traffic_class, flow_label, payload_len, next_header and hop_limit.

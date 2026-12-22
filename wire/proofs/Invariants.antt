@@ -5,17 +5,29 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.core.specs.Sequences.Slice.Nested use flattened
-from Rattle.wire.crate.given use checksum-sum-given, tcp-push_sack-given, tcp-read_options-given
+from Rattle.wire.crate.given use checksum-copy-given, checksum-sum_from-given, tcp-push_sack-given, tcp-read_options-given
 from Rattle.wire.specs.Lemmas.Checksum use SumSoFar
+from Rattle.wire.specs.Lemmas.Lanes use total
 from Rattle.wire.specs.Lemmas.Tcp use Written, reads
 from Rattle.wire.specs.Tcp use decode_options, words
-from native.List use length, take
+from native.List use drop, length, take
 from std.List use [], ◌++◌, ◌∷◌
 from std.Path use ◌≡◌
 
-abbrev pub checksum-sum {𝓁} : checksum-sum-given {𝓁, _}
-checksum-sum = record {
-  words = λ now. SumSoFar now.bytes.now (flattened now.words-iterator ++ now.rest.now) now.total;
+abbrev pub checksum-sum_from {𝓁} : checksum-sum_from-given {𝓁, _}
+checksum-sum_from = record {
+  words = λ now. SumSoFar now.start now.bytes.now (flattened now.words-iterator ++ now.rest.now) now.total;
+}
+
+abbrev pub checksum-copy {𝓁} : checksum-copy-given {𝓁, _}
+checksum-copy = record {
+  blocks = λ now.
+    SumSoFar 0 now.bytes.now now.rest.now (total now.even + total now.odd)
+    × (length now.out.old ≡ length now.bytes.now)
+    × (now.at + length now.rest.now ≡ length now.bytes.now)
+    × (now.rest.now ≡ drop now.at now.bytes.now)
+    × (take now.at now.out.old ≡ take now.at now.bytes.now);
+  blocks-measure = λ now. length now.rest;
 }
 
 abbrev pub tcp-read_options {𝓁} : tcp-read_options-given {𝓁, _}

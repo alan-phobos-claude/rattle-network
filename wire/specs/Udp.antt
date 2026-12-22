@@ -6,7 +6,7 @@
 -- jumbogram has (RFC 2675), is refused. The caller decides about ports, and 0 isn't refused here.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌
-from Rattle.wire.specs.Checksum use checksum
+from Rattle.wire.specs.Checksum use Bytes, checksum, ones_sum
 from Rattle.wire.specs.Ipv4 use u16_at
 from Rattle.wire.specs.Pseudo use pseudo_header, segment_sum
 from Rattle.wire.types use V4, V6, pseudo-Addresses as Addresses, udp-Header as Header
@@ -65,3 +65,9 @@ encode addresses h payload =
 
 pub record Encodes (h : Header) (payload : List ℕ) : Type 0 where
   pub whole : h.len ≡ 8 + length payload
+
+-- What `emit` gives, which sees only the payload's sum: the header for any payload that has it and the length.
+abbrev pub Writes : Addresses → Header → (payload_sum : ℕ) → (result : List ℕ) → Type 0
+Writes addresses h payload_sum result =
+    (payload : List ℕ) → Bytes payload → Encodes h payload → ones_sum payload ≡ payload_sum
+    → result ≡ encode addresses h payload

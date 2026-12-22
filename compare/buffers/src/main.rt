@@ -64,7 +64,7 @@ fn swapped(receive: &mut Receive, ring: &mut [u8], text: &[u8], out: &mut [u8])
     }
 }
 
-/// The application writes a segment's text, it goes into a packet, and the peer acknowledges it.
+/// The application writes a segment's text, it goes into a packet with its sum taken, and the peer acknowledges it.
 #[unconfined]
 fn sent(send: &mut Send, ring: &mut [u8], text: &[u8], packet: &mut [u8])
     requires sound { send_spec.Sound (length ring.old) send.old }
@@ -76,7 +76,7 @@ fn sent(send: &mut Send, ring: &mut [u8], text: &[u8], packet: &mut [u8])
         if packet.len() > send.len as usize || count > send.len - send.sent {
             return;
         }
-        send.copy(ring, 0, packet);
+        black_box(send.copy(ring, 0, packet));
         black_box(&mut *packet);
         send.advance(count);
         black_box(send.acknowledge(ring.len(), send.unacked.wrapping_add(count)));

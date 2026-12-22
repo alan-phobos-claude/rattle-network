@@ -3,10 +3,10 @@
 -- A header that is written and read back is the same header.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.wire.specs.Checksum use checksum, ones_add, ones_sum
+from Rattle.wire.specs.Checksum use checksum, ones_sum
 from Rattle.wire.specs.Lemmas.Checksum use
-    Bytes, Bytes-append, filled-verifies, norm, norm-bound, norm-same, ones_sum-norm, word_sum, word_sum-append
-from Rattle.wire.specs.Lemmas.Pseudo use InRange, pseudo_header-Bytes, pseudo_header-even, three-parts
+    Bytes, Bytes-append, filled-verifies, norm, norm-add, norm-both, norm-bound, norm-same, ones_sum-norm, word_sum, word_sum-append
+from Rattle.wire.specs.Lemmas.Pseudo use InRange, pseudo_header-Bytes, pseudo_header-even
 from Rattle.wire.specs.Pseudo use pseudo_header, segment_sum
 from Rattle.wire.specs.Udp use
     Encodes, before_checksum, datagram_checksum, decode, encode, fields, is_valid, may_omit, sent
@@ -14,7 +14,7 @@ from Rattle.wire.types use pseudo-Addresses as Addresses, udp-Header as Header
 from native.Bool use eqb, leb
 from native.List use length, length-append, take, take_of_length-le
 from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.List use List, append_assoc, ◌++◌, ◌∷◌
 from std.Option use none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -65,16 +65,25 @@ before-Bytes h fits =
     (omega fits.source_port, (omega, (omega fits.destination_port, (omega, (omega fits.len, (omega, tt))))))
 
 -- What `emit` adds up.
-pub emit-sum : (a : Addresses) (h : Header) (payload : List ℕ) → InRange a → Fits h → Bytes payload
-    → ones_add (ones_add (ones_sum (pseudo_header a 17 h.len)) (ones_sum (before_checksum h ++ [ 0, 0 ]))) (ones_sum payload)
+pub emit-total : (a : Addresses) (h : Header) (payload : List ℕ) (total : ℕ) → InRange a → Fits h → Bytes payload
+    → norm total ≡ norm (word_sum (pseudo_header a 17 h.len))
+    → norm (total + h.source_port + h.destination_port + h.len + ones_sum payload)
       ≡ ones_sum (pseudo_header a 17 h.len ++ before_checksum h ++ 0 ∷ 0 ∷ payload)
-emit-sum a h payload r fits b =
-    let zeros : Bytes [ 0, 0 ] = (omega, (omega, tt)) in
-    three-parts a 17 h.len (before_checksum h ++ [ 0, 0 ]) payload r omega fits.len refl
-      (Bytes-append (before_checksum h) [ 0, 0 ] (before-Bytes h fits) zeros) b
-    ∙ ap ones_sum
-        (append_assoc (pseudo_header a 17 h.len) (before_checksum h ++ [ 0, 0 ]) payload
-        ∙ sym (append_assoc (pseudo_header a 17 h.len) (before_checksum h) (0 ∷ 0 ∷ payload)))
+emit-total a h payload total r fits b is =
+    let segment : List ℕ = before_checksum h ++ 0 ∷ 0 ∷ payload in
+    let fields : ℕ = h.source_port + h.destination_port + h.len in
+    let pseudo : List ℕ = pseudo_header a 17 h.len in
+    let bytes : Bytes segment = Bytes-append (before_checksum h) (0 ∷ 0 ∷ payload) (before-Bytes h fits) (omega, (omega, b)) in
+    ap (λ x. norm (total + h.source_port + h.destination_port + h.len + x)) (ones_sum-norm payload b)
+    ∙ norm-add (total + h.source_port + h.destination_port + h.len) (word_sum payload)
+    ∙ ap norm (let e : total + h.source_port + h.destination_port + h.len + word_sum payload
+        ≡ total + (fields + word_sum payload) = omega in e)
+    ∙ norm-both total (fields + word_sum payload) (word_sum pseudo) (word_sum segment) is
+        (ap norm (let e : fields + word_sum payload ≡ word_sum segment = omega in e))
+    ∙ ap norm (sym (word_sum-append pseudo segment (pseudo_header-even a 17 h.len r)))
+    ∙ sym (ones_sum-norm (pseudo ++ segment)
+        (Bytes-append pseudo segment (pseudo_header-Bytes a 17 h.len r omega fits.len) bytes))
+    ∙ ap ones_sum (sym (append_assoc pseudo (before_checksum h) (0 ∷ 0 ∷ payload)))
 
 all_true : {a b c d : Bool} → a ≡ true → b ≡ true → c ≡ true → d ≡ true → (a && b && c && d) ≡ true
 all_true a b c d = rw (a, b, c, d) refl

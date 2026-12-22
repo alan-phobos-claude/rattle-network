@@ -28,8 +28,8 @@ rm -rf "$out/core"
 mkdir -p "$core/specs/Numbers"
 echo 'pub mod specs' > "$core/Lib.antt"
 echo 'pub mod Numbers' > "$core/specs.antt"
-echo 'pub mod Bits' > "$core/specs/Numbers.antt"
-ln -s "$RATTLE"/rattle/library/core/specs/Numbers/Bits.antt "$core/specs/Numbers/"
+printf 'pub mod Bits\npub mod Simd\n' > "$core/specs/Numbers.antt"
+ln -s "$RATTLE"/rattle/library/core/specs/Numbers/{Bits,Simd}.antt "$core/specs/Numbers/"
 
 semantics=$RATTLE/rattle/logic/semantics
 cat > "$out/antt-project.json" <<END

@@ -9,24 +9,27 @@ from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from RattleGenerated.Prelude use inl, inr
 from Rattle.core.specs.Numbers.Bits use big_endian
 from Rattle.wire.crate.needs use
-    tcp-edge-returns-goal, tcp-emit-returns-goal, tcp-parse-returns-goal, tcp-push-returns-goal,
-    tcp-push_mss-returns-goal, tcp-push_sack-edges-preserved-goal, tcp-push_sack-returns-then-blocks-eq0-goal,
-    tcp-push_sack_permitted-returns-goal, tcp-push_timestamps-returns-goal, tcp-push_window_scale-returns-goal,
-    tcp-read_options-options-preserved-goal
+    tcp-edge-returns-goal, tcp-parse-returns-goal, tcp-push-returns-goal, tcp-push_mss-returns-goal,
+    tcp-push_sack-edges-preserved-goal, tcp-push_sack-push-end-2-requires-goal, tcp-push_timestamps-returns-goal,
+    tcp-write_options-returns-goal, tcp-emit-returns-goal, tcp-push_sack-returns-then-blocks-eq0-goal,
+    tcp-push_sack_permitted-returns-goal, tcp-push_window_scale-returns-goal, tcp-read_options-options-preserved-goal
 from Rattle.wire.crate.proofs.Transport use known_range
-from Rattle.wire.specs.Checksum use ones_add, ones_sum
-from Rattle.wire.specs.Lemmas.Checksum use Bytes, Bytes-each
+from Rattle.wire.specs.Checksum use ones_sum
+from Rattle.wire.specs.Lemmas.Checksum use Bytes, Bytes-each, norm, norm-norm, ones_sum-norm, word_sum
 from Rattle.wire.specs.Lemmas.Tcp use
-    Fits, Written, all_true, and_then, assembled, emit-sum, next_edge, nothing_written, pushed, reads, reads-nop, reads-option
+    Fits, Written, WritesOptions, only_timestamps, all_true, and_then, assembled, emit-total, next_edge,
+    nothing_written, pushed, sack-room, reads, reads-nop, reads-option
 from Rattle.wire.specs.Ipv4 use u16_at, u32_at
 from Rattle.wire.specs.Pseudo use bytes32, pseudo_header
-from Rattle.wire.specs.Tcp use after_checksum, before_checksum, decode_options, fields, flags, header_checksum, header_len, is_valid, one, option_bytes
+from Rattle.wire.specs.Tcp use
+    after_checksum, before_checksum, decode_options, encode_options, timestamps_bytes, fields, flags, header_checksum,
+    header_len, is_valid, one, option_bytes
 from native.Bool use eqb, leb
-from native.List use replicate, drop, get_elem?, get_or, get_or-append, get_or-eq_default, length, take, take-append-drop
-from std.Bool use cond, true
+from native.List use drop, get_elem?, get_or, get_or-append, get_or-eq_default, length, take, take-append-drop
+from std.Bool use cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use none, some
-from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
 big_endian-bytes32 : (n : ℕ) → n < 2 ^ 32 → big_endian 4 n ≡ bytes32 n
 big_endian-bytes32 n fits = λ i. [ a i, b i, c i, d i ]
@@ -74,45 +77,52 @@ tcp-edge-returns known = elim known.if-at-len.branch [
 ]
 
 pub tcp-push-returns {𝓁} : tcp-push-returns-goal {𝓁}
-tcp-push-returns known =
-    pushed known.args.bytes.old known.args.bytes.new known.args.word known.args.at known.ranges.bytes-length known.requires
-      known.ranges.word-length
-      (known.index.ensures.value.1
-        ∙ ap (λ l. (take known.args.at (take (known.args.at + 4) known.args.bytes.old) ++ l) ++ drop (known.args.at + 4) known.args.bytes.old)
+tcp-push-returns generics known =
+    pushed known.args.bytes.old known.args.bytes.new known.args.part known.args.at generics.N known.requires
+      known.ranges.part-length
+      (known.end-bytes ∙ known.index.ensures.value.1
+        ∙ ap (λ l. (take known.args.at (take (known.args.at + generics.N) known.args.bytes.old) ++ l)
+            ++ drop (known.args.at + generics.N) known.args.bytes.old)
             known.copy_from_slice.ensures.value)
 
 pub tcp-push_mss-returns {𝓁} : tcp-push_mss-returns-goal {𝓁}
 tcp-push_mss-returns known = elim known.match-mss.branch [
-  | inl way ↦ rw (way.in-None.is, way.value-is, way.end-bytes) (nothing_written known.args.bytes.old known.args.at)
+  | inl way ↦ rw (way.in-None.is, way.value-is, known.end-bytes, way.bytes-is) (nothing_written known.args.bytes.old known.args.at)
   | inr way ↦ 
       let same : [ 2, 4, way.element-value.value, way.element-value-2.value ]
           ≡ [ 2, 4, way.in-Some.field-0 / 256, way.in-Some.field-0 % 256 ] = grind_qf in
-      rw (way.in-Some.is, way.value-is, ← same) way.push.ensures.value
+      rw (way.in-Some.is, way.value-is, known.end-bytes, way.bytes-is, ← same) way.push.ensures.value
 ]
 
 pub tcp-push_window_scale-returns {𝓁} : tcp-push_window_scale-returns-goal {𝓁}
 tcp-push_window_scale-returns known = elim known.match-scale.branch [
-  | inl way ↦ rw (way.in-None.is, way.value-is, way.end-bytes) (nothing_written known.args.bytes.old known.args.at)
-  | inr way ↦ rw (way.in-Some.is, way.value-is) way.push.ensures.value
+  | inl way ↦ rw (way.in-None.is, way.value-is, known.end-bytes, way.bytes-is) (nothing_written known.args.bytes.old known.args.at)
+  | inr way ↦ rw (way.in-Some.is, way.value-is, known.end-bytes, way.bytes-is) way.push.ensures.value
 ]
 
 pub tcp-push_sack_permitted-returns {𝓁} : tcp-push_sack_permitted-returns-goal {𝓁}
 tcp-push_sack_permitted-returns known = elim known.if-permitted.branch [
-  | inl way ↦ rw (way.if-permitted.is, way.value-is) way.push.ensures.value
-  | inr way ↦ rw (way.if-permitted.is, way.value-is, way.end-bytes) (nothing_written known.args.bytes.old known.args.at)
+  | inl way ↦ rw (way.if-permitted.is, way.value-is, known.end-bytes, way.bytes-is) way.push.ensures.value
+  | inr way ↦ rw (way.if-permitted.is, way.value-is, known.end-bytes, way.bytes-is) (nothing_written known.args.bytes.old known.args.at)
 ]
 
 pub tcp-push_timestamps-returns {𝓁} : tcp-push_timestamps-returns-goal {𝓁}
 tcp-push_timestamps-returns known = elim known.match-timestamps.branch [
-  | inl way ↦ rw (way.in-None.is, way.value-is, way.end-bytes) (nothing_written known.args.bytes.old known.args.at)
-  | inr way ↦ 
-      let value = rw (way.to_be_bytes.ensures.value ∙ big_endian-bytes32 way.in-Some.field-0.0 way.ranges-value.value)
-        at way.push-second.ensures.value in
-      let echo = rw (way.to_be_bytes-in-Some.ensures.value ∙ big_endian-bytes32 way.in-Some.field-0.1 way.ranges-echo.echo)
-        at way.push.ensures.value in
-      rw (way.in-Some.is, way.value-is)
-        (and_then _ _ _ _ _ _ _ _ (and_then _ _ _ _ _ _ _ _ way.push-first.ensures.value value) echo)
+  | inl way ↦ rw (way.in-None.is, way.value-is, known.end-bytes, way.bytes-is) (nothing_written known.args.bytes.old known.args.at)
+  | inr way ↦
+      let value = way.to_be_bytes-v0.ensures.value ∙ big_endian-bytes32 way.in-Some.field-0.0 way.ranges-value.value in
+      let echo = way.to_be_bytes-e0.ensures.value ∙ big_endian-bytes32 way.in-Some.field-0.1 way.ranges-echo.echo in
+      let same : [ 1, 1, 8, 10, way.element-value.value, way.element-value-2.value, way.element-value-3.value, way.element-value-4.value,
+          way.element-value-5.value, way.element-value-6.value, way.element-value-7.value, way.element-value-8.value ]
+          ≡ timestamps_bytes (some way.in-Some.field-0) = grind_qf (value, echo) in
+      rw (way.in-Some.is, way.value-is, known.end-bytes, way.bytes-is, ← same) way.push.ensures.value
 ]
+
+pub tcp-push_sack-push-end-2-requires {𝓁} : tcp-push_sack-push-end-2-requires-goal {𝓁}
+tcp-push_sack-push-end-2-requires known =
+    omega (sack-room known.args.blocks known.args.at known.edges.i known.edges.end (length known.args.bytes.old) known.args.edges.now
+      known.if-blocks-eq0.is known.requires.0 known.ranges.edges-length known.edges-test.is known.requires.1 known.edges.invariant.1.end_is,
+      known.edges.bytes-keeps_length, known.borrow-push.length)
 
 pub tcp-push_sack-returns-then-blocks-eq0 {𝓁} : tcp-push_sack-returns-then-blocks-eq0-goal {𝓁}
 tcp-push_sack-returns-then-blocks-eq0 known =
@@ -231,21 +241,58 @@ tcp-parse-returns known =
     }))
     ∙ sym (ap (λ ok. cond ok (some (fields segment)) none) valid)
 
+
+pub tcp-write_options-returns {𝓁} : tcp-write_options-returns-goal {𝓁}
+tcp-write_options-returns known =
+    let o = known.args.options.now in
+    let end = known.push_sack-end.result in
+    let whole = and_then _ _ _ _ _ _ _ _ known.push_mss-end.ensures.value
+      (and_then _ _ _ _ _ _ _ _ known.push_window_scale-end.ensures.value
+        (and_then _ _ _ _ _ _ _ _ known.push_sack_permitted-end.ensures.value
+          (and_then _ _ _ _ _ _ _ _ known.push_timestamps-end.ensures.value known.push_sack-end.ensures.value))) in
+    let read : known.index.result.now ≡ encode_options o = known.index.ensures.value ∙ whole.holds in
+    let bytes : Bytes (encode_options o) = rw (← read) (Bytes-each known.index.result.now known.index.range-items) in
+    rw known.end-bytes (record {
+      written = subst (λ n. Written known.args.bytes.old known.borrow-push_sack.new 0 n (encode_options o))
+        (whole.end_is ∙ (let e : 0 + length (encode_options o) ≡ length (encode_options o) = omega in e)) whole;
+      sum = ap norm (known.sum.ensures.value ∙ ap ones_sum read ∙ ones_sum-norm (encode_options o) bytes)
+        ∙ norm-norm (word_sum (encode_options o));
+      small = omega known.sum.range;
+    })
+
+none_given : (o : Option ℕ) → elim o [ some _ ↦ false | none ↦ true ] ≡ true → o ≡ none
+none_given none _ = refl
+none_given (some _) is = absurd (grind is)
+
 pub tcp-emit-returns {𝓁} : tcp-emit-returns-goal {𝓁}
 tcp-emit-returns known =
-    let h = known.args.header.now in
-    let part : take known.match-options.value-field-1 known.match-options.value-field-0 ≡ option_bytes h.options =
-      elim known.match-options.branch [
-        | inl way ↦ rw (way.in-None.is, way.value-field-1-is) refl
-        | inr way ↦ rw (way.in-Some.is, way.value-field-1-is, way.value-field-0-is) way.write_options-options.ensures.value.1
-      ] in
-    let part_length : known.match-options.value-field-1 ≡ length (option_bytes h.options) =
-      elim known.match-options.branch [
-        | inl way ↦ rw (way.in-None.is, way.value-field-1-is) refl
-        | inr way ↦ rw (way.in-Some.is, way.value-field-1-is) way.write_options-options.ensures.value.0
-      ] in
     let a = known.args.addresses.now in
-    let payload = known.args.payload.now in
+    let h = known.args.header.now in
+    let rest = known.match-options.rest in
+    let part = option_bytes h.options in
+    let options : WritesOptions known.split_at_mut-fixed.result.1.old rest part known.match-options.options_total =
+      elim known.match-options.branch [
+        | inl way ↦ rw (way.in-None.is, way.rest-is, way.options_total-is) (record {
+            written = nothing_written known.split_at_mut-fixed.result.1.old 0;
+            sum = refl;
+            small = omega;
+          })
+        | inr way ↦
+            let o = way.in-Some.field-0 in
+            elim way.after-if-is_none.branch [
+              | inl fast ↦
+                  let only : encode_options o ≡ timestamps_bytes o.timestamps =
+                    only_timestamps o
+                      (none_given o.mss (sym way.is_none.ensures.value ∙ fast.if-is_none.is))
+                      (none_given o.window_scale (sym fast.is_none-then-is_none.ensures.value ∙ fast.if-is_none-then-is_none.is))
+                      fast.if-not-sack_permitted.is fast.if-sack_blocks-eq0.is in
+                  rw (way.in-Some.is, way.rest-is, way.options_total-is, fast.rest-is, fast.options_total-is, only)
+                    fast.write_timestamps-options_total.ensures.value
+              | inr slow ↦
+                  rw (way.in-Some.is, way.rest-is, way.options_total-is, slow.rest-is, slow.options_total-is)
+                    slow.write_options-options_total.ensures.value
+            ]
+      ] in
     let fits : Fits h = record {
       source_port = known.ranges.header-source_port;
       destination_port = known.ranges.header-destination_port;
@@ -254,31 +301,32 @@ tcp-emit-returns known =
       window = known.ranges.header-window;
       urgent = known.ranges.header-urgent;
     } in
-    let len_is : known.len-2.result ≡ h.header_len + length payload = omega (known.len-2.is, known.len.ensures.value) in
     let flags_is : known.flags.result ≡ flags h = known.flags.is in
-    let fixed_sum : known.sum.result ≡ ones_sum (before_checksum h ++ [ 0, 0, h.urgent / 256, h.urgent % 256 ]) =
-      known.sum.ensures.value ∙ grind_qf (flags_is) in
-    let all : known.add-2.result ≡ ones_sum (pseudo_header a 6 (h.header_len + length payload)
-        ++ (before_checksum h ++ (0 ∷ 0 ∷ (after_checksum h ++ payload)))) =
-      known.add-2.ensures.value
-      ∙ ap₂ ones_add
-          (known.add-front.ensures.value
-            ∙ ap₂ ones_add
-                (known.add.ensures.value
-                  ∙ ap₂ ones_add (known.pseudo_sum.ensures.value ∙ ap (λ n. ones_sum (pseudo_header a 6 n)) len_is) fixed_sum)
-                (known.sum-2.ensures.value ∙ ap ones_sum (known.index.ensures.value ∙ part)))
-          known.sum-3.ensures.value
-      ∙ emit-sum a h (h.header_len + length payload) payload
-          (known_range a known.ranges.addresses-variants.V4 known.ranges.addresses-variants.V6) fits known.requires.room
-          (omega known.requires.fits)
-          (rw (← part) (Bytes-front known.match-options.value-field-0 known.match-options.value-field-1 (Bytes-each _ known.ranges-value-field-0.options-items)))
-          (Bytes-each payload known.ranges.payload-items) in
-    let c = header_checksum a h payload in
-    let written : known.index-2.result.new ≡ before_checksum h ++ [ c / 256, c % 256, h.urgent / 256, h.urgent % 256 ] =
-      known.copy_from_slice.ensures.value ∙ grind_qf (flags_is, all) in
-    assembled (before_checksum h ++ [ c / 256, c % 256, h.urgent / 256, h.urgent % 256 ]) (drop 20 (replicate 60 0))
-      known.match-options.value-field-0 (option_bytes h.options) known.borrow-index.new known.borrow-index-2.new
-      known.match-options.value-field-1 h.header_len refl
-      (known.index-2.ensures.value.1 ∙ ap (λ l. l ++ drop 20 (replicate 60 0)) written)
-      (known.index-3.ensures.value.1 ∙ ap (λ l. take 20 known.borrow-index.new ++ l) known.copy_from_slice-2.ensures.value)
-      (omega (known.requires.whole, part_length)) part
+    let fixed_is = known.end-fixed ∙ known.copy_from_slice.ensures.value in
+    let parts = assembled known.args.packet.old known.args.packet.new known.split_at_mut-fixed.result.0.new rest part h.header_len
+      (ap length fixed_is)
+      (known.end-packet ∙ known.split_at_mut-fixed.ensures.writes_back
+        ∙ ap (λ l. known.split_at_mut-fixed.result.0.new ++ l) known.end-rest)
+      (rw (← known.split_at_mut-fixed.ensures.rest) options.written) known.requires.encodes.whole in
+    record {
+      header = λ payload bytes size sum.
+        let c = header_checksum a h payload in
+        let len_is : known.len.result ≡ h.header_len + length payload = omega (known.len.is, size) in
+        let all : known.fold.result ≡ ones_sum (pseudo_header a 6 (h.header_len + length payload)
+            ++ (before_checksum h ++ (0 ∷ 0 ∷ (after_checksum h ++ payload)))) =
+          known.fold.ensures.value
+          ∙ ap norm (known.total.is ∙ (λ i.
+              known.pseudo_total.result + h.source_port + h.destination_port + h.sequence + h.acknowledgment
+              + (known.offset.is i * 256 + flags_is i) + h.window + h.urgent + known.match-options.options_total + sym sum i))
+          ∙ emit-total a h known.len.result known.pseudo_total.result known.match-options.options_total payload
+              (known_range a known.ranges.addresses-variants.V4 known.ranges.addresses-variants.V6) fits
+              known.requires.encodes.room known.len.range
+              (rw (← options.written.holds) (Bytes-front rest (length part) (Bytes-each rest known.ranges-match-options.rest-items)))
+              bytes known.pseudo_total.ensures.value.1 options.sum
+          ∙ ap (λ n. ones_sum (pseudo_header a 6 n ++ (before_checksum h ++ (0 ∷ 0 ∷ (after_checksum h ++ payload))))) len_is in
+        let written : known.split_at_mut-fixed.result.0.new
+            ≡ before_checksum h ++ [ c / 256, c % 256, h.urgent / 256, h.urgent % 256 ] =
+          fixed_is ∙ grind_qf (flags_is, all) in
+        parts.0 ∙ ap (λ l. l ++ part) written;
+      rest = parts.1;
+    }
