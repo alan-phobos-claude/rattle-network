@@ -9,6 +9,7 @@
 use crate::congestion::{Congestion, Phase};
 use crate::receive::Receive;
 use crate::send::Send;
+use crate::seq::Part;
 use crate::state::{self, Connection, Control, Outcome, Reply, State, Terms};
 use crate::timer::{Due, NEVER, Settings, Timer, Wait, needed};
 use wire::tcp::{Header, NO_OPTIONS};
@@ -313,9 +314,13 @@ impl Endpoint {
         if was_new {
             self.opens(config, now, header);
         }
+        if out.peer_closed {
+            // Nothing comes after the FIN, whatever came before it.
+            self.receive.forget();
+        }
         let mut readable = 0;
         if out.part.keep != 0 {
-            readable = self.take(incoming, header.sequence, text, &out);
+            readable = self.take(incoming, text, &out.part);
         }
         let count = self.connection.unacked.wrapping_sub(unacked);
         if count != 0 {
@@ -394,13 +399,9 @@ impl Endpoint {
 
     /// Stores the text. Returns how many more bytes can be read.
     #[inline(always)]
-    fn take(&mut self, incoming: &mut [u8], sequence: u32, text: &[u8], out: &Outcome) -> u32 {
-        if out.peer_closed {
-            // Nothing comes after the FIN, whatever came before it.
-            self.receive.forget();
-        }
-        let more = self.receive.store(incoming, sequence, text);
-        let taken = if out.part.at == 0 { out.part.keep } else { 0 };
+    fn take(&mut self, incoming: &mut [u8], text: &[u8], part: &Part) -> u32 {
+        let more = self.receive.take(incoming, part, text);
+        let taken = if part.at == 0 { part.keep } else { 0 };
         if more != taken {
             self.connection.filled(more - taken);
         }
