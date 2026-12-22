@@ -24,7 +24,7 @@ fn time(bytes: &[u8]) -> u64 {
             best = took;
         }
     }
-    best / (calls / 10 + 1)
+    best * 10 / calls
 }
 
 #[unconfined]
