@@ -85,12 +85,30 @@ Each milestone ends with green proofs **and** green interop tests.
 | **M0** | Toolchain and repo: pinned Rattle, Bazel module, CI, a "hello" crate proved and run, a TAP test harness using Linux network namespaces | `bazel test //...` passes in CI |
 | **M1** (part done, see Status) | `wire/`: Ethernet II, ARP, IPv4 (options parsed but not acted on), IPv6 (the fixed header; extension headers not walked), ICMP and ICMPv6 echo, neighbor discovery (RFC 4861), UDP, the TCP header and options (MSS, window scale, SACK-permitted, timestamps), checksum | P1–P3 proved. Round-trips over a pcap corpus pass. Fuzzed differentially against smoltcp's parsers. |
 | **M2** | `core/` with ARP and ICMP, neighbor discovery and ICMPv6, plus the TAP driver | `ping` from the Linux host to our stack succeeds over IPv4 and IPv6 |
+| **M2b** | Routes, a default gateway and several addresses per interface | Our stack reaches a host behind a router. Proved: the longest matching route is taken |
 | **M3** | UDP and `api::UdpSocket` | A UDP echo server answers `nc -u`. P8 proved. |
 | **M4** (started, before M2 and M3) | TCP part 1: the RFC 9293 state machine, handshake, data transfer, FIN/RST, retransmission, RTO (RFC 6298) | `curl` gets a page from our HTTP demo. packetdrill basics pass. P4–P7 proved. |
-| **M4b** | IP fragments. IPv4: reassemble what arrives (RFC 791, 815) in a fixed number of buffers with a time limit, and split UDP datagrams that don't fit. IPv6: the same with its fragment header (RFC 8200), which smoltcp doesn't list. Overlapping fragments are dropped (RFC 5722, and the same for IPv4). TCP never needs to send any. Until then, the interface drops fragments | Proved: a datagram is delivered only if it is whole, and its bytes are the fragments' bytes at their offsets. A 4000-byte `ping` works at MTU 1500 |
+| **M4b** | IP fragments. IPv4: reassemble what arrives (RFC 791, 815) in a fixed number of buffers with a time limit, and split UDP datagrams that don't fit. IPv6: the same with its fragment header (RFC 8200). Overlapping fragments are dropped (RFC 5722, and the same for IPv4). TCP never needs to send any. Until then, the interface drops fragments | Proved: a datagram is delivered only if it is whole, and its bytes are the fragments' bytes at their offsets. A 4000-byte `ping` works at MTU 1500 |
 | **M5** | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
 | **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
+| **M8** | DHCPv4, DNS, SLAAC, ICMP and raw sockets, multicast | Each works against its usual Linux counterpart |
+
+### Features, against smoltcp 0.14.0
+
+| Feature of smoltcp | Here |
+|---|---|
+| TCP and UDP over IPv4 and IPv6, window scaling, delayed ACKs, Nagle, keep-alive, probes, Reno | M3 to M5, most of TCP's parts proved |
+| CUBIC | M6 |
+| Ethernet, ARP with a cache, neighbor discovery, echo replies, ICMP errors | M2 |
+| IP fragments | M4b |
+| Routes and a default gateway, several addresses | M2b: needed to leave the local network |
+| DHCPv4, DNS, IPv6 autoconfiguration (SLAAC) | M8: needed for a host that configures itself |
+| ICMP and raw sockets, multicast (IGMP, MLD), mDNS, IPv6 extension headers | M8 |
+| IEEE 802.15.4, 6LoWPAN, RPL (low-power radio), IPsec headers | Not planned |
+| Bare-metal and other processors than x86-64 | Impossible with Rattle today |
+
+Planned here, and not in smoltcp: SACK, TCP timestamps, silly window avoidance, batches of packets, and the proofs.
 
 ## 5. Test strategy
 
