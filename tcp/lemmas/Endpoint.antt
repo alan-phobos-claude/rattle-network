@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use Err, Ok, inl, inr, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Lemmas.Machine use near
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion, largest_flight
 from Rattle.tcp.specs.Endpoint use
-    Agrees, Answers, Arrived, Replies, is_outdated, remembered, taken, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, text_at, window_of
+    Agrees, Answers, Drops, Arrived, Replies, is_outdated, remembered, taken, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, text_at, window_of
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.Receive use Consumes, Forgets, Holds as HoldsReceived, Puts, Sound as IsSoundReceive, Starts as StartsReceive, Within
 from Rattle.tcp.specs.Send use Advances, Frees as FreesSend, Holds as HoldsSent, Sound as IsSoundSend
@@ -66,7 +66,7 @@ pub record IsCareful (nagle : Bool) (old new : Endpoint) (result : Option (ℕ �
     → old.send.sent < new.send.sent → fin ≡ false
     → (count ≡ old.congestion.mss) ⊎ (offset ≡ 0) ⊎ (old.connection.max_send_window / 2 ≤ count)
   pub idle : result ≡ none → new.send ≡ old.send
-  pub stamps : new.stamps ≡ old.stamps
+  pub sides : (new.stamps ≡ old.stamps) × (new.edge ≡ old.edge)
 
 -- After a timeout, all that is in flight may be lost.
 pub record IsLost (e : Endpoint) : Type 0 where
@@ -535,7 +535,7 @@ closed-sound c incoming outgoing e d t was is = record {
   opening = was.opening; timer = was.timer; stamps = was.stamps;
 }
 
-some-injective : {a b : Segment} → some a ≡ some b → a ≡ b
+pub some-injective : {a b : Segment} → some a ≡ some b → a ≡ b
 some-injective {a} is = ap (elim [ none ↦ a | some b ↦ b ]) is
 
 -- ---- Segments behind the handshake. `e` is from before all, and `m` from just before the header was made.
@@ -1301,7 +1301,7 @@ arrives c now incoming outgoing e x z w ring ring' h text out more count settled
     counts keeps timer current answers)
 
 pub drops-old : (c : Config) (now incoming outgoing : ℕ) (e w : Endpoint) (ring : List ℕ) (h : Header) (text : List ℕ) (t : Tcb) (seq ack : ℕ)
-    → is_outdated e.stamps now h ≡ true → Sound c incoming outgoing e t → Keeps e w → IsSoundTimer c.timers w.timer
+    → Drops now e w h → Sound c incoming outgoing e t → Keeps e w → IsSoundTimer c.timers w.timer
     → Arrived c now incoming outgoing e w ring ring h text quiet t seq ack t
 drops-old c now incoming outgoing e w ring h text t seq ack old was keeps timer = record {
   sound = kept-sound c incoming outgoing e w t was keeps timer;
@@ -1349,7 +1349,7 @@ keeps-both z y w first later =
 pub replied : (c : Config) (now : ℕ) (m m' : Timer) (e : Endpoint) (out : Outcome) → Replies c now m e out
     → m.ack_at ≡ m'.ack_at → m.challenge_at ≡ m'.challenge_at → Replies c now m' e out
 replied c now m m' e out is acks challenges = record {
-  at_once = is.at_once; later = is.later; gaps = is.gaps; challenge = λ reply. rw challenges at is.challenge reply;
+  limit = λ reply. rw (acks, challenges) at is.limit reply; at_once = is.at_once; later = is.later; gaps = is.gaps; challenge = λ reply. rw challenges at is.challenge reply;
   sooner = rw acks at is.sooner; syn = is.syn; reset = is.reset; linger = is.linger;
 }
 
@@ -1378,3 +1378,9 @@ keeps-it s now h len w reply low fits beyond small small_too =
 
 pub keeps-it-off : (s : Stamps) (now : ℕ) (h : Header) (len : ℕ) (reply : Reply) → s.is_on ≡ false → s ≡ remembered s now h len reply
 keeps-it-off s now h len reply off = grind only (off)
+
+pub counts-connection : (c : Config) (outgoing : ℕ) (x z : Endpoint) (count acked : ℕ) → Counts c outgoing x z count acked
+    → z.connection ≡ x.connection
+counts-connection c outgoing x z count acked (progressed busy makes) = makes.same.0
+counts-connection c outgoing x z count acked (heard_again none_new repeats) = repeats.same.0
+counts-connection c outgoing x z count acked (neither none_new same_x) = rw same_x refl

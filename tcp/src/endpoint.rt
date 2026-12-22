@@ -116,7 +116,9 @@ fn min(a: u32, b: u32) -> u32
 
 /// Our clock for timestamps.
 #[inline(always)]
-fn ticks(now: u64) -> u32 {
+fn ticks(now: u64) -> u32
+    ensures { result ≡ now / 1024 % 4294967296 }
+{
     (now / 1024 % 4294967296) as u32
 }
 
@@ -421,7 +423,7 @@ impl Endpoint {
     fn heeds(&mut self, config: &Config, now: u64, header: &Header, len: u32) -> Outcome
         requires config { spec.IsConfig config.now }
         requires short { len ≤ 65535 }
-        ensures same { (self.new.timer ≡ self.old.timer) × (self.old.connection.state ≢ types.state-State.SynSent → self.new.stamps ≡ self.old.stamps) }
+        ensures same { (self.new.timer ≡ self.old.timer) × (self.old.connection.state ≢ types.state-State.SynSent → (self.new.stamps ≡ self.old.stamps) × (self.new.congestion ≡ self.old.congestion)) }
         ensures prepares { (incoming outgoing : ℕ) → parts.Prepares config.now incoming outgoing self.old self.new header.now len result }
     {
         let was_new = matches!(self.connection.state, State::SynSent);
@@ -444,7 +446,7 @@ impl Endpoint {
         ensures same { parts.Keeps self.old self.new }
         ensures timer { (s : types.timer-Settings) → timer_spec.Sound s self.old.timer → timer_spec.Sound s self.new.timer }
         ensures current { result ≡ true → (self.new ≡ self.old) × (spec.is_outdated self.old.stamps now header.now ≡ false) }
-        ensures old { result ≡ false → spec.is_outdated self.old.stamps now header.now ≡ true }
+        ensures old { result ≡ false → spec.Drops now self.old self.new header.now }
     {
         if header.rst {
             return true;
@@ -471,7 +473,7 @@ impl Endpoint {
     /// our ACK for it was lost. If its timestamp weren't echoed, the peer would measure a far too long round trip.
     #[inline(always)]
     fn remember(&mut self, now: u64, header: &Header, out: &Outcome)
-        ensures same { parts.Keeps self.old self.new × (self.new.timer ≡ self.old.timer) }
+        ensures same { parts.Keeps self.old self.new × (self.new.timer ≡ self.old.timer) × (self.new.resend ≡ self.old.resend) }
         ensures stamps { self.new.stamps ≡ spec.taken self.old.stamps now header.now out.now.reply }
     {
         if header.rst || matches!(out.reply, Reply::Challenge) {
@@ -530,7 +532,11 @@ impl Endpoint {
         requires soon { now < timer_spec.latest }
         requires some { 0 < count }
         requires may { parts.MayCount config.now outgoing self.old count acked was_opening }
-        ensures { parts.Progresses config.now outgoing self.old self.new count acked }
+        ensures progresses { parts.Progresses config.now outgoing self.old self.new count acked }
+        ensures partial {
+            was_opening ≡ false → self.old.congestion.phase ≡ types.congestion-Phase.Recovery → count < self.old.congestion.recover
+            → self.new.resend ≡ true
+        }
     {
         self.send.free(outgoing, acked);
         let echoed = if self.timer.is_timing || !self.stamps.is_on { None } else { self.echoed(now, header) };
@@ -553,7 +559,13 @@ impl Endpoint {
     /// Maybe a duplicate ACK by RFC 5681, 2. Its text and its window are checked already.
     fn repeated(&mut self, header: &Header, out: &Outcome)
         requires { congestion_spec.Sound self.old.congestion × parts.HasTcb self.old.connection }
-        ensures { parts.Repeats self.old self.new }
+        ensures repeats { parts.Repeats self.old self.new }
+        ensures third {
+            header.now.ack ≡ true → header.now.acknowledgment ≡ self.old.connection.unacked
+            → header.now.syn ≡ false → header.now.fin ≡ false → header.now.rst ≡ false → out.now.reply ≡ types.state-Reply.NoReply
+            → self.old.connection.syn_acked ≡ true → self.old.congestion.phase ≡ types.congestion-Phase.Open
+            → self.old.congestion.duplicates ≡ 2 → self.new.resend ≡ true
+        }
     {
         if header.ack
             && header.acknowledgment == self.connection.unacked
@@ -572,7 +584,7 @@ impl Endpoint {
         requires config { spec.IsConfig config.now }
         requires soon { now < timer_spec.latest }
         requires timer { timer_spec.Sound config.now.timers self.old.timer }
-        ensures same { parts.Keeps self.old self.new × (self.new.stamps ≡ self.old.stamps) }
+        ensures same { parts.Keeps self.old self.new × (self.new.stamps ≡ self.old.stamps) × (self.new.resend ≡ self.old.resend) }
         ensures timer { timer_spec.Sound config.now.timers self.new.timer }
         ensures replies { spec.Replies config.now now self.old.timer self.new out.now }
     {
@@ -614,7 +626,7 @@ impl Endpoint {
             (outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now incoming outgoing self.old t
             → (t' : state_spec.Tcb) × spec.Nexts config.now incoming outgoing self.old self.new result t t'
         }
-        ensures urges { spec.Urges config.now now self.old self.new result }
+        ensures urges { spec.Urges config.now now incoming self.old self.new result }
         ensures acks {
             result ≡ None → self.new.connection.state ≢ types.state-State.Closed → self.new.connection.state ≢ types.state-State.SynSent
             → now < self.new.timer.ack_at
@@ -645,7 +657,7 @@ impl Endpoint {
     #[inline(always)]
     fn is_usual(&self, now: u64) -> bool
         ensures usual { result ≡ true → parts.IsUsual self.now }
-        ensures calm { result ≡ true → (self.now.answer ≡ types.endpoint-Answer.Nothing) × (now < self.now.timer.at) }
+        ensures calm { result ≡ true → (self.now.answer ≡ types.endpoint-Answer.Nothing) × (self.now.resend ≡ false) × (now < self.now.timer.at) }
     {
         matches!(self.answer, Answer::Nothing)
             && self.connection.syn_acked
@@ -665,7 +677,7 @@ impl Endpoint {
             (size outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now size outgoing self.old t
             → (t' : state_spec.Tcb) × parts.Unusually config.now size outgoing self.old self.new result t t'
         }
-        ensures urges { spec.Urges config.now now self.old self.new result }
+        ensures urges { spec.Urges config.now now incoming self.old self.new result }
     {
         if let Answer::Refusal(reply) = self.answer {
             self.answer = Answer::Nothing;
@@ -711,7 +723,7 @@ impl Endpoint {
         requires tcb { parts.HasTcb self.old.connection }
         ensures times { parts.TimesOut config.now self.old self.new }
         ensures syn { self.old.connection.syn_acked ≡ false → self.new.answer ≡ types.endpoint-Answer.Syn }
-        ensures stamps { self.new.stamps ≡ self.old.stamps }
+        ensures sides { (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
         ensures lost { self.old.connection.syn_acked ≡ true → parts.IsLost self.new }
     {
         let is_syn = !self.connection.syn_acked;
@@ -731,7 +743,7 @@ impl Endpoint {
         ensures next { (size outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now size outgoing self.old t → parts.Unusually config.now size outgoing self.old self.new result t t }
         ensures syn { self.old.answer ≡ types.endpoint-Answer.Syn → (s : types.endpoint-Segment) × (result ≡ Some s) × (s.control.syn ≡ true) }
         ensures options { (s : types.endpoint-Segment) → result ≡ Some s → (s.control.syn ≡ true) × spec.HasOptions config.now self.old.connection s }
-        ensures same { (self.new.send ≡ self.old.send) × (self.new.stamps ≡ self.old.stamps) }
+        ensures same { (self.new.send ≡ self.old.send) × (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
     {
         if !matches!(self.answer, Answer::Syn) {
             return None;
@@ -762,7 +774,7 @@ impl Endpoint {
 
     #[inline(always)]
     fn stamp(&self, now: u64) -> (u32, u32)
-        ensures { result.1 ≡ self.now.stamps.recent }
+        ensures { (result.0 ≡ (now / 1024 + self.now.stamps.base) % 4294967296) × (result.1 ≡ self.now.stamps.recent) }
     {
         (ticks(now).wrapping_add(self.stamps.base), self.stamps.recent)
     }
@@ -773,7 +785,7 @@ impl Endpoint {
         requires sound { (config : types.endpoint-Config) × (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config incoming outgoing self.old }
         requires busy { (t : state_spec.Tcb) → state_spec.Is self.old.connection t → parts.IsBusy self.old t }
         ensures picks { (config : types.endpoint-Config) → parts.Pick config self.old self.new (Some (0, result.0, result.1)) }
-        ensures stamps { self.new.stamps ≡ self.old.stamps }
+        ensures sides { (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
     {
         if self.send.sent != 0 {
             return (1, false);
@@ -799,6 +811,10 @@ impl Endpoint {
         requires open { (self.old.connection.syn_acked ≡ true) × (self.old.connection.state ≢ types.state-State.Closed) }
         ensures picks { parts.Pick config.now self.old self.new result }
         ensures careful { parts.IsCareful config.now.nagle self.old self.new result }
+        ensures early {
+            self.old.resend ≡ true → self.old.connection.unacked ≢ self.old.connection.next → 0 < self.old.connection.send_window
+            → (count : ℕ) × (fin : Bool) × (result ≡ Some (0, count, fin)) × (0 < count + state_spec.one fin)
+        }
         ensures again {
             parts.IsLost self.old → self.old.connection.unacked ≢ self.old.connection.next → 0 < self.old.connection.send_window
             → (count : ℕ) × (fin : Bool) × (result ≡ Some (0, count, fin)) × (0 < count + state_spec.one fin)
@@ -876,7 +892,9 @@ impl Endpoint {
         requires tcb { parts.HasTcb self.old.connection }
         requires size { incoming ≤ 1073741824 }
         ensures cuts { parts.Cuts self.old self.new sequence offset count fin result }
-        ensures stamps { spec.HasStamps self.old.stamps self.new.stamps result }
+        ensures stamps { spec.HasStamps now self.old.stamps self.new.stamps result }
+        ensures grows { spec.GrowsWell config.now incoming self.old.edge self.new.connection result.window }
+        requires config { spec.IsConfig config.now }
     {
         let expected = self.connection.expected;
         let window = self.offer(config, incoming);
@@ -897,7 +915,8 @@ impl Endpoint {
     /// How much of the free room was offered already.
     #[inline(always)]
     fn promised(&self) -> u32
-        ensures { parts.Promises self.now result }
+        ensures promises { parts.Promises self.now result }
+        ensures value { result ≡ spec.promised_of self.now.edge self.now.connection }
     {
         let ahead = self.edge.wrapping_sub(self.connection.expected);
         // More text than offered may have come.
@@ -911,6 +930,7 @@ impl Endpoint {
         requires size { incoming ≤ 1073741824 }
         ensures same { parts.KeepsAll self.old self.new }
         ensures offers { parts.OffersWindow self.old self.new result }
+        ensures grows { spec.GrowsWell config.now incoming self.old.edge self.old.connection result }
     {
         let promised = self.promised();
         let step = min((incoming / 2) as u32, config.mss as u32);
@@ -946,7 +966,7 @@ impl Endpoint {
         ensures timer { timer_spec.Sound config.now.timers self.new.timer }
         ensures rests { (t : state_spec.Tcb) → state_spec.Is self.old.connection t → parts.Waits self.new t }
         ensures waits { timer_spec.WaitsFor config.now.timers self.old.timer now self.new.timer.wait self.new.timer }
-        ensures notes { (self.new.answer ≡ self.old.answer) × (self.new.resend ≡ self.old.resend) × (self.new.stamps ≡ self.old.stamps) }
+        ensures notes { (self.new.answer ≡ self.old.answer) × (self.new.resend ≡ self.old.resend) × (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
     {
         let is_waiting = self.send.len != self.send.sent || self.has_closed() && !self.connection.fin_sent;
         let is_shut = self.connection.syn_acked && self.connection.send_window == 0;

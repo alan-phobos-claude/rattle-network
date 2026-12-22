@@ -20,7 +20,7 @@ from Rattle.tcp.specs.State use closed as closed_tcb
 from Rattle.tcp.specs.Timer use IsAllowed, Needs, latest
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
-    Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, LastAck, Later, Linger, NoReply, Open, Refusal, Reset,
+    Ack, Challenge, CloseWait, Closed, Closing, Established, FinWait1, FinWait2, Flight, LastAck, Later, Linger, NoReply, Open, Recovery, Refusal, Reset,
     ResetAck, SynAck, SynReceived, SynSent, TimeWait,
     endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices, endpoint-Segment as Segment,
     endpoint-Stamps as Stamps, timer-Timer as Timer, state-Connection as Connection, state-Outcome as Outcome, state-Reply as Reply, state-State as State
@@ -183,6 +183,7 @@ pub record Replies (c : Config) (now : ℕ) (m : Timer) (e : Endpoint) (out : Ou
   pub gaps : out.reply ≡ Later → e.receive.has_runs ≡ true → e.timer.ack_at ≤ now
   -- RFC 5961, 7: unless there were too many.
   pub challenge : out.reply ≡ Challenge → m.challenge_at ≤ now → e.timer.ack_at ≤ now
+  pub limit : out.reply ≡ Challenge → now < m.challenge_at → e.timer.ack_at ≡ m.ack_at
   -- An ACK that was due stays so.
   pub sooner : e.timer.ack_at ≤ m.ack_at
   pub syn : (out.reply ≡ types.state-Reply.Syn) ⊎ (out.reply ≡ SynAck) → e.answer ≡ types.endpoint-Answer.Syn
@@ -190,14 +191,39 @@ pub record Replies (c : Config) (now : ℕ) (m : Timer) (e : Endpoint) (out : Ou
   -- RFC 9293, 3.10.7.4: "restart the 2 MSL timeout".
   pub linger : out.time_wait ≡ true → (e.timer.wait ≡ Linger) × (e.timer.at ≡ now + c.timers.time_wait)
 
+-- A duplicate ACK by RFC 5681, 2: nothing new in it, while something is in flight. `d` is the connection after it.
+pub record IsDuplicate (e : Endpoint) (d : Connection) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
+  pub plain : (h.ack ≡ true) × (h.syn ≡ false) × (h.fin ≡ false) × (h.rst ≡ false) × (len ≡ 0) × (out.reply ≡ NoReply)
+  pub busy : (d.syn_acked ≡ true) × (d.unacked ≢ d.next)
+  pub same : (d.unacked ≡ e.connection.unacked) × (h.acknowledgment ≡ d.unacked) × (d.send_window ≡ e.connection.send_window)
+
+-- When to send the segment at SND.UNA again before its timer says so.
+pub record Hastens (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
+  -- RFC 5681, 3.2: with the third duplicate ACK.
+  pub third : IsDuplicate e e'.connection h len out → e.congestion.phase ≡ Open → e.congestion.duplicates ≡ 2 → e'.resend ≡ true
+  -- RFC 6582, 3.2: with an ACK of a part of what was in flight then.
+  pub partial : (count : ℕ) → (count + e.connection.unacked) % 4294967296 ≡ e'.connection.unacked → 0 < count → count < 4294967296
+    → e.connection.syn_acked ≡ true → e.congestion.phase ≡ Recovery → count < e.congestion.recover → e'.resend ≡ true
+
 pub record Answers (c : Config) (now : ℕ) (e e' : Endpoint) (h : Header) (len : ℕ) (out : Outcome) : Type 0 where
   pub replies : Replies c now e.timer e' out
   pub stamps : e.connection.state ≢ SynSent → e'.stamps ≡ remembered e.stamps now h len out.reply
+  pub hastens : e.connection.state ≢ SynSent → Hastens e e' h len out
+
+abbrev pub has_times : Header → Bool
+has_times h = elim h.options [ none ↦ false | some o ↦ is_some o.timestamps ]
+
+-- "If the segment is not acceptable, send an ACK [..] and drop the segment" (RFC 7323, 5.3), unless there were too many.
+pub record Drops (now : ℕ) (e e' : Endpoint) (h : Header) : Type 0 where
+  pub old : is_outdated e.stamps now h ≡ true
+  pub silent : has_times h ≡ false → e' ≡ e
+  pub limit : now < e.timer.challenge_at → e' ≡ e
+  pub asks : has_times h ≡ true → e.timer.challenge_at ≤ now → e'.timer.ack_at ≤ now
 
 -- One segment is one step of the state machine, and then text that waited may fill a gap. RFC 7323's test may drop the
 -- segment before that.
 pub data Advances (c : Config) (now : ℕ) (e e' : Endpoint) (t : Tcb) (h : Header) (len seq ack : ℕ) (t' : Tcb) (n : Notices) : Type 0 where
-  drops : is_outdated e.stamps now h ≡ true → t' ≡ t → n ≡ quiet → Advances c now e e' t h len seq ack t' n
+  drops : Drops now e e' h → t' ≡ t → n ≡ quiet → Advances c now e e' t h len seq ack t' n
   steps : (u : Tcb) (out : Outcome) (filled : ℕ) → is_outdated e.stamps now h ≡ false → Step t (segment h len seq ack) u out → Fills filled u t'
     → n ≡ record {
         readable = n.readable; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed;
@@ -334,15 +360,30 @@ pub record HasOptions (c : Config) (d : Connection) (s : Segment) : Type 0 where
   pub scale : s.window_scale ≡ cond (scales d) (some d.terms.receive_scale) none
   pub timestamps : is_some s.timestamps ≡ d.terms.timestamps
 
+-- How much of the free room was offered before, where `edge` is the end of that.
+abbrev pub promised_of : (edge : ℕ) → Connection → ℕ
+promised_of edge d =
+    cond (ltb ((edge + 4294967296 - d.expected) % 4294967296) 2147483648)
+      (min ((edge + 4294967296 - d.expected) % 4294967296) d.receive_window) 0
+
+-- RFC 9293, 3.8.6.2.2, against silly windows: more is offered only once it is "at least as large as the smaller of one
+-- half the receive buffer space" or "the maximum segment size", but for rounding.
+abbrev pub GrowsWell : Config → (incoming edge : ℕ) → Connection → (window : ℕ) → Type 0
+GrowsWell c incoming edge d window =
+    promised_of edge d + 2 ^ d.terms.receive_scale ≤ window * 2 ^ d.terms.receive_scale
+    → min (incoming / 2) c.mss ≤ d.receive_window - promised_of edge d
+
 -- What has to go out does.
 -- RFC 7323, 3.2 and 4.3: a segment without a SYN echoes TS.Recent, and its ACK is the new Last.ACK.sent.
-pub record HasStamps (old new : Stamps) (s : Segment) : Type 0 where
+pub record HasStamps (now : ℕ) (old new : Stamps) (s : Segment) : Type 0 where
   pub on : is_some s.timestamps ≡ old.is_on
-  pub echo : (value echoed : ℕ) → s.timestamps ≡ some (value, echoed) → echoed ≡ old.recent
+  -- Our clock counts 1024 microseconds.
+  pub value : (value echoed : ℕ) → s.timestamps ≡ some (value, echoed)
+    → (value ≡ (now / 1024 + old.base) % 4294967296) × (echoed ≡ old.recent)
   pub acked : new.acked ≡ s.control.acknowledgment
   pub same : (new.is_on ≡ old.is_on) × (new.base ≡ old.base) × (new.recent ≡ old.recent) × (new.recent_at ≡ old.recent_at)
 
-pub record Urges (c : Config) (now : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
+pub record Urges (c : Config) (now incoming : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
   pub refuses : (reply : Reply) (s : Segment) → e.answer ≡ Refusal reply → refusal_of reply ≡ some s → result ≡ some s
   pub syn : e.connection.syn_acked ≡ false → e.connection.state ≢ Closed → e.answer ≡ types.endpoint-Answer.Syn
     → now < e.timer.give_up_at → (s : Segment) × (result ≡ some s) × (s.control.syn ≡ true)
@@ -352,14 +393,21 @@ pub record Urges (c : Config) (now : ℕ) (e e' : Endpoint) (result : Option Seg
     → e.connection.unacked ≢ e.connection.next → 0 < e.connection.send_window
     → e.timer.wait ≡ Flight → e.timer.at ≤ now → now < e.timer.give_up_at
     → (s : Segment) × (result ≡ some s) × (s.offset ≡ 0) × (0 < s.count + one s.fin)
+  -- The same early, since `Hastens` said so.
+  pub early : e.resend ≡ true → e.connection.syn_acked ≡ true → e.connection.state ≢ Closed → is_time_wait e.connection.state ≡ false
+    → ((reply : Reply) → e.answer ≢ Refusal reply)
+    → e.connection.unacked ≢ e.connection.next → 0 < e.connection.send_window
+    → now < e.timer.at → now < e.timer.give_up_at
+    → (s : Segment) × (result ≡ some s) × (s.offset ≡ 0) × (0 < s.count + one s.fin)
   pub options : (s : Segment) → result ≡ some s → s.control.syn ≡ true → HasOptions c e.connection s
   -- RFC 9293, 3.7.4 and 3.8.6.2.1: new text waits while some is in flight, unless it fills a segment or half of the
   -- largest window so far, or the FIN is behind it. A probe of a window of 0 is another matter.
   pub small : c.nagle ≡ true → 0 < e.connection.send_window → (s : Segment) → result ≡ some s
     → e.send.sent < e'.send.sent → s.fin ≡ false
     → (s.count ≡ e.congestion.mss) ⊎ (s.offset ≡ 0) ⊎ (e.connection.max_send_window / 2 ≤ s.count)
-  pub idle : result ≡ none → (e'.send ≡ e.send) × (e'.stamps ≡ e.stamps)
-  pub stamps : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → HasStamps e.stamps e'.stamps s
+  pub idle : result ≡ none → (e'.send ≡ e.send) × (e'.stamps ≡ e.stamps) × (e'.edge ≡ e.edge)
+  pub stamps : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → HasStamps now e.stamps e'.stamps s
+  pub grows : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → GrowsWell c incoming e.edge e'.connection s.window
 
 -- ---- What the user does
 
