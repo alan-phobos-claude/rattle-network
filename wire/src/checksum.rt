@@ -1,48 +1,28 @@
 // SPDX-License-Identifier: MIT
 
 //! The internet checksum of RFC 1071.
-//!
-//! `sum` is the fast version and `plain_sum` the simple one. They have the same contract.
-
-use core::simd::ToBytes;
-use core::simd::prelude::{SimdUint, u8x32, u64x4};
 
 ghost { use Rattle.wire.specs.Checksum as spec };
 ghost { use Rattle.wire.specs.Lemmas.Checksum as sums };
-ghost { use Rattle.wire.specs.Lemmas.Lanes as lanes };
 
 /// The ones' complement sum of the bytes as big-endian 16-bit words.
 ///
-/// It adds little-endian 32-bit words to 64-bit totals, whose top halves collect the carries. The end folds
-/// those in and swaps the sum's two bytes, which gives the big-endian sum (`ones_sum-swapped`).
-/// The bound keeps the totals from overflowing. No packet comes near it.
+/// It adds little-endian 32-bit words to a 64-bit total, whose top half collects the carries. The end folds
+/// those in and swaps the sum's two bytes, which gives the big-endian sum (`ones_sum-swapped`). At O3 the
+/// compiler turns the loop into vectors, so keep it this plain and time any change with `tools/compare.sh`.
+///
+/// The bound keeps the total from overflowing. No packet comes near it.
 pub fn sum(bytes: &[u8]) -> u16
     requires { length bytes.now ≤ 2 ^ 32 }
     ensures { result ≡ spec.ones_sum bytes.now }
 {
-    let mut rest = bytes;
+    let (words, mut rest) = bytes.as_chunks::<4>();
     let mut total: u64 = 0;
-    // A short packet has no use for vectors.
-    if 64 <= rest.len() {
-        // Two chains of additions, since each has to wait for its last.
-        let (mut even, mut odd) = (u64x4::splat(0), u64x4::splat(0));
-        'blocks: while 64 <= rest.len() {
-            let (block, after) = rest.split_at(64);
-            let (first, second) = block.split_at(32);
-            even = add_words(even, first);
-            odd = add_words(odd, second);
-            rest = after;
-        }
-        total = (even + odd).reduce_sum();
+    'words: for word in words {
+        total += u32::from_le_bytes(*word) as u64;
     }
-    'words: while let Some((chunk, after)) = rest.split_first_chunk::<8>() {
-        let word = u64::from_le_bytes(*chunk);
-        total += word % 4294967296 + word / 4294967296;
-        rest = after;
-    }
-    'pairs: while let Some((chunk, after)) = rest.split_first_chunk::<2>() {
-        let &[low, high] = chunk;
-        total += low as u64 + high as u64 * 256;
+    if let Some((pair, after)) = rest.split_first_chunk::<2>() {
+        total += u16::from_le_bytes(*pair) as u64;
         rest = after;
     }
     if let &[last] = rest {
@@ -52,43 +32,12 @@ pub fn sum(bytes: &[u8]) -> u16
     folded % 256 * 256 + folded / 256
 }
 
-/// Adds the eight little-endian 32-bit words at the start of `bytes`, two to a lane.
-#[inline(always)]
-fn add_words(totals: u64x4, bytes: &[u8]) -> u64x4
-    requires long { 32 ≤ length bytes.now }
-    requires room { lanes.total totals + 2 ^ 35 ≤ 2 ^ 64 }
-    ensures { lanes.total result ≡ lanes.total totals + sums.little_sum32 (take 32 bytes.now) }
-{
-    let words = u64x4::from_le_bytes(u8x32::from_slice(bytes));
-    let low = words & u64x4::splat(4294967295);
-    let high = words >> u64x4::splat(32);
-    totals + low + high
-}
-
 /// Folds the carries of a plain sum back in.
 #[inline(always)]
 fn fold(total: u64) -> u16
     ensures { result ≡ sums.norm total }
 {
     if total == 0 { 0 } else { ((total - 1) % 65535 + 1) as u16 }
-}
-
-/// The same as `sum`, by the definition's big-endian words.
-pub fn plain_sum(bytes: &[u8]) -> u16
-    requires { length bytes.now ≤ 2 ^ 32 }
-    ensures { result ≡ spec.ones_sum bytes.now }
-{
-    let mut total: u64 = 0;
-    let mut rest = bytes;
-    'pairs: while let Some((chunk, after)) = rest.split_first_chunk::<2>() {
-        let &[high, low] = chunk;
-        total += high as u64 * 256 + low as u64;
-        rest = after;
-    }
-    if let &[last] = rest {
-        total += last as u64 * 256;
-    }
-    fold(total)
 }
 
 /// What goes into a checksum field whose own two bytes are zero in `bytes`.

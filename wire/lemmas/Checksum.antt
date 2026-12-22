@@ -8,7 +8,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use little_endian
 from Rattle.wire.specs.Checksum use checksum, ones_add, ones_sum
-from native.List use get_elem?, length
+from native.List use drop, get_elem?, length, take
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
 from std.Option use some
@@ -74,24 +74,10 @@ ones_sum-norm (high ∷ low ∷ rest) h =
     ap (ones_add (high * 256 + low)) (ones_sum-norm rest h.1.1)
     ∙ ones_add-norm (high * 256 + low) (word_sum rest) (omega (h.0, h.1.0))
 
-pub ones_sum-bound : (bytes : List ℕ) → Bytes bytes → ones_sum bytes ≤ 65535
-ones_sum-bound bytes h = rw (ones_sum-norm bytes h) (norm-bound (word_sum bytes))
-
 -- Numbers that differ by a multiple of 65535 have the same norm, unless just one is 0.
 pub norm-same : (n k : ℕ) → (n ≡ 0 → k ≡ 0) → norm (n + 65535 * k) ≡ norm n
 norm-same zero k h = ap norm (let e : zero + 65535 * k ≡ zero = omega (h refl) in e)
 norm-same (suc n) k _ = norm-multiple (suc n) k omega
-
--- The step of a loop that takes eight bytes at once, as two big-endian 32-bit numbers.
-pub wide-step : (a b c d e f g h sum rest : ℕ)
-    → norm (sum + (a * 16777216 + b * 65536 + c * 256 + d) + (e * 16777216 + f * 65536 + g * 256 + h) + rest)
-      ≡ norm (sum + word_sum (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) + rest)
-wide-step a b c d e f g h sum rest =
-    let k : ℕ = a * 256 + b + e * 256 + f in
-    let narrow : ℕ = sum + word_sum (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) + rest in
-    let whole : sum + (a * 16777216 + b * 65536 + c * 256 + d) + (e * 16777216 + f * 65536 + g * 256 + h) + rest
-        ≡ narrow + 65535 * k = omega in
-    ap norm whole ∙ norm-same narrow k (λ none. omega none)
 
 -- ---- Sums in pieces
 
@@ -105,14 +91,6 @@ word_sum-append (high ∷ low ∷ front) back h = omega (word_sum-append front b
 pub Bytes-append : (front back : List ℕ) → Bytes front → Bytes back → Bytes (front ++ back)
 Bytes-append [] back _ h = h
 Bytes-append (x ∷ front) back h k = (h.0, Bytes-append front back h.1 k)
-
-pub Bytes-front : (front back : List ℕ) → Bytes (front ++ back) → Bytes front
-Bytes-front [] back _ = tt
-Bytes-front (x ∷ front) back h = (h.0, Bytes-front front back h.1)
-
-pub Bytes-back : (front back : List ℕ) → Bytes (front ++ back) → Bytes back
-Bytes-back [] back h = h
-Bytes-back (x ∷ front) back h = Bytes-back front back h.1
 
 -- ---- Filling in a checksum
 
@@ -184,87 +162,35 @@ ones_sum-swapped bytes h =
     ∙ sym (norm-times (little_sum bytes))
     ∙ sym (norm-swap (norm (little_sum bytes)) (norm-bound (little_sum bytes)))
 
--- ---- 32-bit words
+-- ---- The loop of `sum`
 
--- The plain sum of the little-endian 32-bit words, and of what is left as 16-bit ones.
-abbrev pub little_sum32 : List ℕ → ℕ
-little_sum32 [] = 0
-little_sum32 (a ∷ []) = a
-little_sum32 (a ∷ b ∷ []) = a + b * 256
-little_sum32 (a ∷ b ∷ c ∷ []) = a + b * 256 + c
-little_sum32 (a ∷ b ∷ c ∷ d ∷ rest) = a + b * 256 + c * 65536 + d * 16777216 + little_sum32 rest
+-- The total and what is left have the norm of the whole. Each byte so far added at most 2 ^ 30 to the total.
+abbrev pub SumSoFar : (bytes rest : List ℕ) (total : ℕ) → Type 0
+SumSoFar bytes rest total =
+    (norm (total + little_sum rest) ≡ norm (little_sum bytes))
+    × (total + length rest * 1073741824 ≤ length bytes * 1073741824)
 
--- The sum of the upper halves of the 32-bit words.
-uppers : List ℕ → ℕ
-uppers [] = 0
-uppers (_ ∷ []) = 0
-uppers (_ ∷ _ ∷ []) = 0
-uppers (_ ∷ _ ∷ _ ∷ []) = 0
-uppers (_ ∷ _ ∷ c ∷ d ∷ rest) = c + d * 256 + uppers rest
+-- What follows the loop: at most one 16-bit word, and at most one byte.
+pub pair-left : (rest pair after : List ℕ) (w : ℕ) → 2 ≤ length rest → length rest < 4
+    → pair ≡ take 2 rest → after ≡ drop 2 rest → little_endian 2 w ≡ pair → w < 65536
+    → (little_sum rest ≡ w + little_sum after) × length after < 2
+pair-left [] _ _ _ h _ _ _ _ _ = absurd (omega h)
+pair-left (_ ∷ []) _ _ _ h _ _ _ _ _ = absurd (omega h)
+pair-left (a ∷ b ∷ rest) pair after w _ short is_pair is_after is small =
+    let bytes : little_endian 2 w ≡ a ∷ b ∷ [] = is ∙ is_pair in
+    (grind (bytes, is_after), omega (ap length is_after, short))
 
-wide-narrow : (bytes : List ℕ) → little_sum32 bytes ≡ little_sum bytes + 65535 * uppers bytes
-unfolding uppers
-wide-narrow [] = refl
-wide-narrow (_ ∷ []) = omega
-wide-narrow (_ ∷ _ ∷ []) = omega
-wide-narrow (_ ∷ _ ∷ _ ∷ []) = omega
-wide-narrow (_ ∷ _ ∷ _ ∷ _ ∷ rest) = omega (wide-narrow rest)
+pub none-left : (rest : List ℕ) → length rest < 2 → length rest ≢ 1 → little_sum rest ≡ 0
+none-left [] _ _ = refl
+none-left (x ∷ []) _ h = absurd (h refl)
+none-left (x ∷ y ∷ rest) h _ = absurd (omega h)
 
-uppers-le : (bytes : List ℕ) → uppers bytes ≤ little_sum bytes
-unfolding uppers
-uppers-le [] = omega
-uppers-le (_ ∷ []) = omega
-uppers-le (_ ∷ _ ∷ []) = omega
-uppers-le (_ ∷ _ ∷ _ ∷ []) = omega
-uppers-le (_ ∷ _ ∷ _ ∷ _ ∷ rest) = omega (uppers-le rest)
-
-pub little_sum-append : (front back : List ℕ) → length front % 2 ≡ 0
-    → little_sum (front ++ back) ≡ little_sum front + little_sum back
-little_sum-append [] back _ = omega
-little_sum-append (_ ∷ []) back h = absurd (omega h)
-little_sum-append (low ∷ high ∷ front) back h = omega (little_sum-append front back (omega h))
-
--- The step of a loop that moves a part of what is left into its total, as 32-bit words.
-pub words-step : (total : ℕ) (front back : List ℕ) → length front % 2 ≡ 0
-    → norm (total + little_sum32 front + little_sum back) ≡ norm (total + little_sum (front ++ back))
-words-step total front back even =
-    let whole : total + little_sum32 front + little_sum back
-        ≡ total + little_sum (front ++ back) + 65535 * uppers front =
-      omega (wide-narrow front, little_sum-append front back even) in
-    ap norm whole
-    ∙ norm-same _ (uppers front) (λ none. omega (none, uppers-le front, little_sum-append front back even))
-
--- One 64-bit word, as `sum` adds it when what is left is too short for a block.
-pub word-step : (total w : ℕ) (rest : List ℕ) → w < 18446744073709551616
-    → norm (total + (w % 4294967296 + w / 4294967296) + little_sum rest)
-      ≡ norm (total + little_sum (little_endian 8 w ++ rest))
-word-step total w rest h =
-    ap (λ s. norm (total + s + little_sum rest)) (let e : w % 4294967296 + w / 4294967296 ≡ little_sum32 (little_endian 8 w) = omega in e)
-    ∙ words-step total (little_endian 8 w) rest refl
-
--- ---- The ends of the loops
+pub one-left : (rest : List ℕ) (x : ℕ) → length rest ≡ 1 → get_elem? rest 0 ≡ some x → little_sum rest ≡ x
+one-left [] x h _ = absurd (omega h)
+one-left (y ∷ []) x _ at = grind_qf at
+one-left (y ∷ z ∷ rest) x h _ = absurd (omega h)
 
 -- From what Rattle knows of any `&[u8]`.
 pub Bytes-each : (l : List ℕ) → ((i x : ℕ) → get_elem? l i ≡ some x → x < 256) → Bytes l
 Bytes-each [] _ = tt
 Bytes-each (x ∷ rest) h = (h 0 x refl, Bytes-each rest (λ i y at. h (suc i) y at))
-
-pub sums-none : (rest : List ℕ) → length rest < 2 → length rest ≢ 1 → (little_sum rest ≡ 0) × (word_sum rest ≡ 0)
-sums-none [] _ _ = (refl, refl)
-sums-none (x ∷ []) _ h = absurd (h refl)
-sums-none (x ∷ y ∷ rest) h _ = absurd (omega h)
-
-pub sums-last : (rest : List ℕ) (x : ℕ) → length rest ≡ 1 → get_elem? rest 0 ≡ some x
-    → (little_sum rest ≡ x) × (word_sum rest ≡ x * 256)
-sums-last [] x h _ = absurd (omega h)
-sums-last (y ∷ []) x _ at = let e : y ≡ x = grind_qf at in (e, ap (λ z. z * 256) e)
-sums-last (y ∷ z ∷ rest) x h _ = absurd (omega h)
-
--- A byte adds at most 2 ^ 30 to the total.
-pub little_sum32-bound : (bytes : List ℕ) → Bytes bytes → little_sum32 bytes ≤ length bytes * 1073741824
-little_sum32-bound [] _ = omega
-little_sum32-bound (a ∷ []) h = omega h.0
-little_sum32-bound (a ∷ b ∷ []) h = omega (h.0, h.1.0)
-little_sum32-bound (a ∷ b ∷ c ∷ []) h = omega (h.0, h.1.0, h.1.1.0)
-little_sum32-bound (a ∷ b ∷ c ∷ d ∷ rest) h =
-    omega (h.0, h.1.0, h.1.1.0, h.1.1.1.0, little_sum32-bound rest h.1.1.1.1)

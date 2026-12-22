@@ -18,6 +18,7 @@ bazel build --output_groups=code //wire   # compile without proving
 bazel build //wire                        # prove; the first run also checks Rattle's library
 tools/check-specs.sh                      # only the specs and lemmas, with AnTT (`cargo build` in ../rattle/antt)
 tools/compare.sh                          # test and time against smoltcp
+bazel run //compare/timing                # time the checksum in a proved program
 ```
 
 License: MIT.
