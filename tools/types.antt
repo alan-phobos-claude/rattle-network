@@ -5,6 +5,7 @@
 
 from Prim.Native.Nat use ℕ
 from std.Bool use Bool
+from std.List use List
 
 -- ipv4.rt
 pub record ipv4-Header : Type 0 where
@@ -19,3 +20,14 @@ pub record ipv4-Header : Type 0 where
   pub protocol : ℕ
   pub source : ℕ
   pub destination : ℕ
+
+-- pseudo.rt
+pub data pseudo-Addresses : Type 0 where
+  V4 : ℕ → ℕ → pseudo-Addresses
+  V6 : List ℕ → List ℕ → pseudo-Addresses
+
+-- udp.rt
+pub record udp-Header : Type 0 where
+  pub source_port : ℕ
+  pub destination_port : ℕ
+  pub len : ℕ

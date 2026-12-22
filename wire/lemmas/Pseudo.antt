@@ -1,0 +1,84 @@
+-- SPDX-License-Identifier: MIT
+
+-- The sum of a pseudo-header and a segment, from the sums of its pieces.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.wire.specs.Checksum use ones_add, ones_sum
+from Rattle.wire.specs.Lemmas.Checksum use
+    Bytes, Bytes-append, norm, norm-add, norm-bound, ones_add-norm, ones_sum-norm, word_sum, word_sum-append
+from Rattle.wire.specs.Pseudo use bytes32, pseudo_header
+from Rattle.wire.types use V4, V6, pseudo-Addresses as Addresses
+from native.List use length, length-append
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub ones_sum-append : (front back : List ℕ) → length front % 2 ≡ 0 → Bytes front → Bytes back
+    → ones_add (ones_sum front) (ones_sum back) ≡ ones_sum (front ++ back)
+ones_sum-append front back even f b =
+    let x : ℕ = word_sum front in
+    let y : ℕ = word_sum back in
+    ap₂ ones_add (ones_sum-norm front f) (ones_sum-norm back b)
+    ∙ ones_add-norm (norm x) y (norm-bound x)
+    ∙ ap norm (let e : norm x + y ≡ y + norm x = omega in e)
+    ∙ norm-add y x
+    ∙ ap norm (let e : y + x ≡ word_sum (front ++ back) = omega (word_sum-append front back even) in e)
+    ∙ sym (ones_sum-norm (front ++ back) (Bytes-append front back f b))
+
+-- What the compiler knows of every `Addresses`.
+abbrev pub InRange : Addresses → Type 0
+InRange (V4 source destination) = (source < 4294967296) × (destination < 4294967296)
+InRange (V6 source destination) = (length source ≡ 16) × (length destination ≡ 16) × Bytes source × Bytes destination
+
+pub bytes32-Bytes : (n : ℕ) → n < 4294967296 → Bytes (bytes32 n)
+bytes32-Bytes n h = (omega, (omega, (omega, (omega, tt))))
+
+pub pseudo_header-Bytes : (a : Addresses) (protocol len : ℕ) → InRange a → protocol < 256 → len < 65536
+    → Bytes (pseudo_header a protocol len)
+pseudo_header-Bytes (V4 s d) protocol len r p l =
+    let last : Bytes [ 0, protocol, len / 256, len % 256 ] = (omega, (p, (omega, (omega, tt)))) in
+    Bytes-append (bytes32 s) (bytes32 d ++ [ 0, protocol, len / 256, len % 256 ]) (bytes32-Bytes s r.0)
+      (Bytes-append (bytes32 d) [ 0, protocol, len / 256, len % 256 ] (bytes32-Bytes d r.1) last)
+pseudo_header-Bytes (V6 s d) protocol len r p l =
+    let last : Bytes [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ] =
+      (omega, (omega, (omega, (omega, (omega, (omega, (omega, (p, tt)))))))) in
+    Bytes-append s (d ++ [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ]) r.2
+      (Bytes-append d [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ] r.3 last)
+
+pub pseudo_header-even : (a : Addresses) (protocol len : ℕ) → InRange a → length (pseudo_header a protocol len) % 2 ≡ 0
+pseudo_header-even (V4 s d) protocol len _ = refl
+pseudo_header-even (V6 s d) protocol len r =
+    let all : length (s ++ (d ++ [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ])) ≡ 40 =
+      omega (length-append s (d ++ [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ]),
+        length-append d [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ], r.0, r.1) in
+    ap (λ n. n % 2) all
+
+-- The V6 pseudo-header from its three pieces.
+pub pseudo_sum-v6 : (s d : List ℕ) (protocol len h l : ℕ) → InRange (V6 s d) → protocol < 256 → len < 65536
+    → h ≡ len / 256 → l ≡ len % 256
+    → ones_add (ones_sum s) (ones_add (ones_sum d) (ones_sum [ 0, 0, h, l, 0, 0, 0, protocol ]))
+      ≡ ones_sum (pseudo_header (V6 s d) protocol len)
+pseudo_sum-v6 s d protocol len h l r p n is_h is_l =
+    let last : Bytes [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ] =
+      (omega, (omega, (omega, (omega, (omega, (omega, (omega, (p, tt)))))))) in
+    (λ i. ones_add (ones_sum s) (ones_add (ones_sum d) (ones_sum [ 0, 0, is_h i, is_l i, 0, 0, 0, protocol ])))
+    ∙ ap (ones_add (ones_sum s)) (ones_sum-append d [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ] (ap (λ k. k % 2) r.1) r.3 last)
+    ∙ ones_sum-append s (d ++ [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ]) (ap (λ k. k % 2) r.0) r.2
+        (Bytes-append d [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ] r.3 last)
+
+pub segment_sum-parts : (a : Addresses) (protocol len : ℕ) (segment : List ℕ)
+    → InRange a → protocol < 256 → len < 65536 → Bytes segment
+    → ones_add (ones_sum (pseudo_header a protocol len)) (ones_sum segment) ≡ ones_sum (pseudo_header a protocol len ++ segment)
+segment_sum-parts a protocol len segment r p n b =
+    ones_sum-append (pseudo_header a protocol len) segment (pseudo_header-even a protocol len r)
+      (pseudo_header-Bytes a protocol len r p n) b
+
+-- The header has the checksum's two bytes as zeros, and the payload follows.
+pub three-parts : (a : Addresses) (protocol len : ℕ) (header payload : List ℕ)
+    → InRange a → protocol < 256 → len < 65536 → length header % 2 ≡ 0 → Bytes header → Bytes payload
+    → ones_add (ones_add (ones_sum (pseudo_header a protocol len)) (ones_sum header)) (ones_sum payload)
+      ≡ ones_sum (pseudo_header a protocol len ++ header ++ payload)
+three-parts a protocol len header payload r p n even h b =
+    ap (λ x. ones_add x (ones_sum payload)) (segment_sum-parts a protocol len header r p n h)
+    ∙ ones_sum-append (pseudo_header a protocol len ++ header) payload
+        (omega (length-append (pseudo_header a protocol len) header, pseudo_header-even a protocol len r, even))
+        (Bytes-append (pseudo_header a protocol len) header (pseudo_header-Bytes a protocol len r p n) h) b

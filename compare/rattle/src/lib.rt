@@ -2,6 +2,8 @@
 
 //! The wire crate for `compare`, by C's calling convention. It is unproved, since foreign code calls it.
 
+mod transport;
+
 use core::slice::from_raw_parts;
 use wire::checksum;
 use wire::ipv4::{self, Header};

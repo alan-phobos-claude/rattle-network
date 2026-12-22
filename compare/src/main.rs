@@ -6,6 +6,7 @@
 //! take the packets of its fuzzer's corpus.
 
 mod smoltcp_checksum;
+mod transport;
 
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr};
@@ -47,17 +48,20 @@ unsafe extern "C" {
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
 }
 
-/// Rattle's stack, its plain sum, and a function that does nothing.
-fn rattle() -> (Stack, Sum, Sum) {
+/// Where Rattle's shared object has a function.
+fn rattle_function(name: &str) -> *mut c_void {
     let path = CString::new(std::env::var("RATTLE_SO").expect("RATTLE_SO")).unwrap();
     let library = unsafe { dlopen(path.as_ptr(), 2) };
     assert!(!library.is_null(), "cannot load {path:?}");
-    let find = |name: &str| {
-        let name = CString::new(name).unwrap();
-        let found = unsafe { dlsym(library, name.as_ptr()) };
-        assert!(!found.is_null(), "no {name:?}");
-        found
-    };
+    let name = CString::new(name).unwrap();
+    let found = unsafe { dlsym(library, name.as_ptr()) };
+    assert!(!found.is_null(), "no {name:?}");
+    found
+}
+
+/// Rattle's stack, its plain sum, and a function that does nothing.
+fn rattle() -> (Stack, Sum, Sum) {
+    let find = rattle_function;
     unsafe {
         let stack = Stack {
             sum: transmute::<*mut c_void, Sum>(find("rattle_sum")),
@@ -246,8 +250,10 @@ fn main() {
     let what = std::env::args().nth(1);
     if what.as_deref() != Some("bench") {
         test();
+        transport::test();
     }
     if what.as_deref() != Some("test") {
         bench();
+        transport::bench();
     }
 }

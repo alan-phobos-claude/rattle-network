@@ -2,6 +2,7 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Transport
 
 from Prim.Native.Nat use ◌+◌
 from RattleGenerated.Prelude use inl, inr

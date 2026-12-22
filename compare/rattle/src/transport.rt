@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: MIT
+
+//! UDP by C's calling convention. An IPv4 address is in the first four of its 16 bytes.
+
+use core::slice::from_raw_parts;
+use wire::pseudo::Addresses;
+use wire::udp;
+
+unsafe fn read_addresses(is_v6: bool, addresses: *const [[u8; 16]; 2]) -> Addresses {
+    let [s, d] = unsafe { *addresses };
+    if is_v6 {
+        Addresses::V6(s, d)
+    } else {
+        Addresses::V4(u32::from_be_bytes([s[0], s[1], s[2], s[3]]), u32::from_be_bytes([d[0], d[1], d[2], d[3]]))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_udp_parse(
+    is_v6: bool, addresses: *const [[u8; 16]; 2], start: *const u8, len: usize, fields: *mut [u32; 3],
+) -> bool {
+    let addresses = unsafe { read_addresses(is_v6, addresses) };
+    match udp::parse(&addresses, unsafe { from_raw_parts(start, len) }) {
+        None => false,
+        Some(h) => {
+            unsafe { *fields = [h.source_port as u32, h.destination_port as u32, h.len as u32] };
+            true
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_udp_emit(
+    is_v6: bool, addresses: *const [[u8; 16]; 2], fields: *const [u32; 3], start: *const u8, len: usize, header: *mut [u8; 8],
+) {
+    let addresses = unsafe { read_addresses(is_v6, addresses) };
+    let f = unsafe { *fields };
+    let h = udp::Header { source_port: f[0] as u16, destination_port: f[1] as u16, len: f[2] as u16 };
+    unsafe { *header = udp::emit(&addresses, &h, from_raw_parts(start, len)) };
+}

@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT
+
+//! The checksum over a pseudo-header and a segment, which UDP and TCP share.
+
+use crate::checksum::sum;
+
+ghost { use Rattle.wire.specs.Checksum as sums };
+ghost { use Rattle.wire.specs.Pseudo as spec };
+
+/// The source and the destination, in this order.
+#[derive(Clone, Copy)]
+pub enum Addresses {
+    V4(u32, u32),
+    V6([u8; 16], [u8; 16]),
+}
+
+/// Ones' complement addition.
+#[inline(always)]
+pub fn add(a: u16, b: u16) -> u16
+    ensures { result ≡ sums.ones_add a b }
+{
+    let total = a as u32 + b as u32;
+    (total % 65536 + total / 65536) as u16
+}
+
+/// The sum of the pseudo-header.
+#[inline]
+pub fn pseudo_sum(addresses: &Addresses, protocol: u8, len: u16) -> u16
+    ensures { result ≡ sums.ones_sum (spec.pseudo_header addresses.now protocol len) }
+{
+    let [high, low] = len.to_be_bytes();
+    match addresses {
+        Addresses::V4(source, destination) => {
+            let [s0, s1, s2, s3] = source.to_be_bytes();
+            let [d0, d1, d2, d3] = destination.to_be_bytes();
+            sum(&[s0, s1, s2, s3, d0, d1, d2, d3, 0, protocol, high, low])
+        }
+        Addresses::V6(source, destination) => {
+            let rest = add(sum(destination), sum(&[0, 0, high, low, 0, 0, 0, protocol]));
+            add(sum(source), rest)
+        }
+    }
+}
+
+/// The sum of the pseudo-header and the segment, which is 65535 if the segment's checksum is right.
+#[inline]
+pub fn segment_sum(addresses: &Addresses, protocol: u8, segment: &[u8]) -> u16
+    requires { length segment.now ≤ 65535 }
+    ensures { result ≡ spec.segment_sum addresses.now protocol segment.now }
+{
+    add(pseudo_sum(addresses, protocol, segment.len() as u16), sum(segment))
+}

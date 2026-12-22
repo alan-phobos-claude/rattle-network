@@ -1,0 +1,122 @@
+-- SPDX-License-Identifier: MIT
+
+-- A header that is written and read back is the same header.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wire.specs.Checksum use checksum, ones_add, ones_sum
+from Rattle.wire.specs.Lemmas.Checksum use
+    Bytes, Bytes-append, filled-verifies, norm, norm-same, ones_sum-bound, ones_sum-norm, word_sum, word_sum-append
+from Rattle.wire.specs.Lemmas.Pseudo use InRange, pseudo_header-Bytes, pseudo_header-even, three-parts
+from Rattle.wire.specs.Pseudo use pseudo_header, segment_sum
+from Rattle.wire.specs.Udp use
+    Encodes, before_checksum, datagram_checksum, decode, encode, fields, is_valid, may_omit, sent
+from Rattle.wire.types use pseudo-Addresses as Addresses, udp-Header as Header
+from native.Bool use eqb, leb
+from native.List use length, length-append, take, take_of_length-le
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The ranges of the fields' types, which the compiler knows of every `Header`.
+pub record Fits (h : Header) : Type 0 where
+  pub source_port : h.source_port < 65536
+  pub destination_port : h.destination_port < 65536
+  pub len : h.len < 65536
+
+sent-suc : (k : ℕ) → sent (suc k) ≡ suc k
+sent-suc k = grind
+
+-- The receiver's test passes even if all ones went out in place of 0.
+pub sent-verifies : (front back : List ℕ) → length front % 2 ≡ 0 → Bytes front → Bytes back
+    → let c = sent (checksum (front ++ 0 ∷ 0 ∷ back)) in ones_sum (front ++ c / 256 ∷ c % 256 ∷ back) ≡ 65535
+sent-verifies front back even f b = by_cases (checksum (front ++ 0 ∷ 0 ∷ back)) refl
+  where
+    bytes : Bytes (front ++ 0 ∷ 0 ∷ back)
+    bytes = Bytes-append front (0 ∷ 0 ∷ back) f (omega, (omega, b))
+    by_cases : (c : ℕ) → c ≡ checksum (front ++ 0 ∷ 0 ∷ back)
+        → ones_sum (front ++ sent c / 256 ∷ sent c % 256 ∷ back) ≡ 65535
+    by_cases (suc k) e =
+        ap (λ c. ones_sum (front ++ c / 256 ∷ c % 256 ∷ back)) (sent-suc k ∙ e) ∙ filled-verifies front back even f b
+    by_cases zero e =
+        let n : ℕ = word_sum (front ++ 0 ∷ 0 ∷ back) in
+        let full : norm n ≡ 65535 =
+          sym (ones_sum-norm (front ++ 0 ∷ 0 ∷ back) bytes) ∙ omega (e, ones_sum-bound (front ++ 0 ∷ 0 ∷ back) bytes) in
+        let more : word_sum (front ++ 255 ∷ 255 ∷ back) ≡ n + 65535 * 1 =
+          omega (word_sum-append front (0 ∷ 0 ∷ back) even, word_sum-append front (255 ∷ 255 ∷ back) even) in
+        let ones : Bytes (255 ∷ 255 ∷ back) = (omega, (omega, b)) in
+        ones_sum-norm (front ++ 255 ∷ 255 ∷ back) (Bytes-append front (255 ∷ 255 ∷ back) f ones)
+        ∙ ap norm more
+        ∙ norm-same n 1 (λ none. absurd (omega (sym full ∙ ap norm none)))
+        ∙ full
+
+pub sent-bound : (c : ℕ) → c ≤ 65535 → (0 < sent c) × (sent c ≤ 65535)
+sent-bound zero h = (omega, omega)
+sent-bound (suc c) h = (omega (sent-suc c), omega (sent-suc c, h))
+
+joined : (n : ℕ) → n / 256 * 256 + n % 256 ≡ n
+joined n = omega
+
+before-Bytes : (h : Header) → Fits h → Bytes (before_checksum h)
+before-Bytes h fits =
+    (omega fits.source_port, (omega, (omega fits.destination_port, (omega, (omega fits.len, (omega, tt))))))
+
+-- What `emit` adds up.
+pub emit-sum : (a : Addresses) (h : Header) (payload : List ℕ) → InRange a → Fits h → Bytes payload
+    → ones_add (ones_add (ones_sum (pseudo_header a 17 h.len)) (ones_sum (before_checksum h ++ [ 0, 0 ]))) (ones_sum payload)
+      ≡ ones_sum (pseudo_header a 17 h.len ++ before_checksum h ++ 0 ∷ 0 ∷ payload)
+emit-sum a h payload r fits b =
+    let zeros : Bytes [ 0, 0 ] = (omega, (omega, tt)) in
+    three-parts a 17 h.len (before_checksum h ++ [ 0, 0 ]) payload r omega fits.len refl
+      (Bytes-append (before_checksum h) [ 0, 0 ] (before-Bytes h fits) zeros) b
+    ∙ ap ones_sum
+        (append_assoc (pseudo_header a 17 h.len) (before_checksum h ++ [ 0, 0 ]) payload
+        ∙ sym (append_assoc (pseudo_header a 17 h.len) (before_checksum h) (0 ∷ 0 ∷ payload)))
+
+all_true : {a b c d : Bool} → a ≡ true → b ≡ true → c ≡ true → d ≡ true → (a && b && c && d) ≡ true
+all_true a b c d = rw (a, b, c, d) refl
+
+pub decode-encode : (a : Addresses) (h : Header) (payload : List ℕ)
+    → InRange a → Fits h → Bytes payload → Encodes h payload
+    → decode a (encode a h payload ++ payload) ≡ some h
+decode-encode a h payload in_range fits bytes e =
+    ap (λ ok. cond ok (some (fields whole)) none) valid ∙ ap some same
+  where
+    c : ℕ
+    c = datagram_checksum a h payload
+    whole : List ℕ
+    whole = encode a h payload ++ payload
+    before : Bytes (before_checksum h)
+    before = before-Bytes h fits
+    pseudo : List ℕ
+    pseudo = pseudo_header a 17 h.len
+    front : Bytes (pseudo_header a 17 h.len ++ before_checksum h)
+    front = Bytes-append pseudo (before_checksum h) (pseudo_header-Bytes a 17 h.len in_range omega fits.len) before
+    even : length (pseudo_header a 17 h.len ++ before_checksum h) % 2 ≡ 0
+    even = omega (length-append pseudo (before_checksum h), pseudo_header-even a 17 h.len in_range)
+    range : (0 < c) × (c ≤ 65535)
+    range = sent-bound (checksum (pseudo ++ before_checksum h ++ 0 ∷ 0 ∷ payload)) omega
+    whole_sum : ones_sum (pseudo_header a 17 h.len ++ (before_checksum h ++ c / 256 ∷ c % 256 ∷ payload)) ≡ 65535
+    whole_sum =
+        ap ones_sum (sym (append_assoc pseudo (before_checksum h) (c / 256 ∷ c % 256 ∷ payload)))
+        ∙ sent-verifies (pseudo ++ before_checksum h) payload even front bytes
+    is_whole : take (h.len / 256 * 256 + h.len % 256) (encode a h payload ++ payload) ≡ encode a h payload ++ payload
+    is_whole = take_of_length-le whole {i = h.len / 256 * 256 + h.len % 256} (omega e.whole)
+    is_len : length (take (h.len / 256 * 256 + h.len % 256) whole) ≡ h.len
+    is_len = ap length is_whole ∙ omega e.whole
+    segment : segment_sum a 17 (take (h.len / 256 * 256 + h.len % 256) whole) ≡ 65535
+    segment = ap (λ n. ones_sum (pseudo_header a 17 n ++ take (h.len / 256 * 256 + h.len % 256) whole)) is_len
+        ∙ ap (λ l. ones_sum (pseudo ++ l)) is_whole ∙ whole_sum
+    valid : is_valid a (encode a h payload ++ payload) ≡ true
+    valid = all_true (let it : leb 8 (length whole) ≡ true = grind in it)
+        (let it : leb 8 (h.len / 256 * 256 + h.len % 256) ≡ true = grind (e.whole) in it)
+        (let it : leb (h.len / 256 * 256 + h.len % 256) (length whole) ≡ true = grind (e.whole) in it)
+        (ap (λ z. cond z (may_omit a) (eqb (segment_sum a 17 (take (h.len / 256 * 256 + h.len % 256) whole)) 65535))
+            (let it : eqb (c / 256 * 256 + c % 256) 0 ≡ false = grind (range.0) in it)
+          ∙ ap (λ n. eqb n 65535) segment)
+    same : fields (encode a h payload ++ payload) ≡ h
+    same = λ i. record {
+      source_port = joined h.source_port i;
+      destination_port = joined h.destination_port i;
+      len = joined h.len i;
+    }

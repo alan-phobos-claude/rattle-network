@@ -1,0 +1,67 @@
+-- SPDX-License-Identifier: MIT
+
+-- UDP, as RFC 768 defines it, and what RFC 8200, 8.1 changes for IPv6.
+--
+-- A datagram may be shorter than the IP payload that it is in, and the rest is ignored. A length of 0, which a
+-- jumbogram has (RFC 2675), is refused. The caller decides about ports, and 0 isn't refused here.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌
+from Rattle.wire.specs.Checksum use checksum
+from Rattle.wire.specs.Ipv4 use u16_at
+from Rattle.wire.specs.Pseudo use pseudo_header, segment_sum
+from Rattle.wire.types use V4, V6, pseudo-Addresses as Addresses, udp-Header as Header
+from native.Bool use eqb, leb
+from native.List use length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A sender that computes no checksum sends 0. RFC 8200 has receivers discard such datagrams over IPv6.
+abbrev pub may_omit : Addresses → Bool
+may_omit (V4 _ _) = true
+may_omit (V6 _ _) = false
+
+abbrev pub is_valid : Addresses → List ℕ → Bool
+is_valid addresses datagram =
+    leb 8 (length datagram)
+    && leb 8 (u16_at datagram 4)
+    && leb (u16_at datagram 4) (length datagram)
+    && cond (eqb (u16_at datagram 6) 0)
+      (may_omit addresses)
+      (eqb (segment_sum addresses 17 (take (u16_at datagram 4) datagram)) 65535)
+
+abbrev pub fields : List ℕ → Header
+fields datagram = record {
+  source_port = u16_at datagram 0;
+  destination_port = u16_at datagram 2;
+  len = u16_at datagram 4;
+}
+
+abbrev pub decode : Addresses → List ℕ → Option Header
+decode addresses datagram = cond (is_valid addresses datagram) (some (fields datagram)) none
+
+-- ---- Writing
+
+abbrev pub before_checksum : Header → List ℕ
+before_checksum h = [
+  h.source_port / 256, h.source_port % 256, h.destination_port / 256, h.destination_port % 256,
+  h.len / 256, h.len % 256
+]
+
+-- A checksum that comes out as 0 is sent as all ones, since 0 says that there is none.
+abbrev pub sent : ℕ → ℕ
+sent c = cond (eqb c 0) 65535 c
+
+abbrev pub datagram_checksum : Addresses → Header → (payload : List ℕ) → ℕ
+datagram_checksum addresses h payload =
+    sent (checksum (pseudo_header addresses 17 h.len ++ before_checksum h ++ 0 ∷ 0 ∷ payload))
+
+-- The header for this payload, which follows it.
+abbrev pub encode : Addresses → Header → (payload : List ℕ) → List ℕ
+encode addresses h payload =
+    let c = datagram_checksum addresses h payload in
+    before_checksum h ++ [ c / 256, c % 256 ]
+
+pub record Encodes (h : Header) (payload : List ℕ) : Type 0 where
+  pub whole : h.len ≡ 8 + length payload

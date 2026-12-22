@@ -1,0 +1,25 @@
+-- SPDX-License-Identifier: MIT
+
+-- The checksum that UDP and TCP share. It covers a pseudo-header, which isn't sent, and then the whole segment.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
+from Rattle.wire.specs.Checksum use ones_sum
+from Rattle.wire.types use V4, V6, pseudo-Addresses as Addresses
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub bytes32 : ℕ → List ℕ
+bytes32 n = [ n / 16777216, n / 65536 % 256, n / 256 % 256, n % 256 ]
+
+-- For IPv4, from RFC 768 and from RFC 9293, 3.1. For IPv6, from RFC 8200, 8.1.
+-- The length is that of the segment's header and data. It is below 65536, since we don't take jumbograms.
+abbrev pub pseudo_header : Addresses → (protocol len : ℕ) → List ℕ
+pseudo_header (V4 source destination) protocol len =
+    bytes32 source ++ bytes32 destination ++ [ 0, protocol, len / 256, len % 256 ]
+pseudo_header (V6 source destination) protocol len =
+    source ++ (destination ++ [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ])
+
+-- It is 65535 for a segment that has its checksum.
+abbrev pub segment_sum : Addresses → (protocol : ℕ) → (segment : List ℕ) → ℕ
+segment_sum addresses protocol segment =
+    ones_sum (pseudo_header addresses protocol (length segment) ++ segment)

@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT
+
+//! The UDP header of RFC 768.
+
+use crate::pseudo::{Addresses, add, pseudo_sum, segment_sum};
+use crate::checksum::sum;
+
+ghost { use Rattle.wire.specs.Udp as spec };
+
+/// A header's fields. Keep `tools/types.antt` the same.
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub source_port: u16,
+    pub destination_port: u16,
+    /// The header's eight bytes and the data.
+    pub len: u16,
+}
+
+/// Reads the datagram at the start of an IP payload. Its own payload is then `datagram[8..len]`.
+///
+/// It gives `None` for exactly those that the spec refuses: a wrong length or checksum.
+pub fn parse(addresses: &Addresses, datagram: &[u8]) -> Option<Header>
+    ensures { result ≡ spec.decode addresses.now datagram.now }
+{
+    let (fixed, _) = datagram.split_first_chunk::<8>()?;
+    let len = u16::from_be_bytes([fixed[4], fixed[5]]);
+    if len < 8 || datagram.len() < len as usize {
+        return None;
+    }
+    let is_v4 = match addresses {
+        Addresses::V4(_, _) => true,
+        Addresses::V6(_, _) => false,
+    };
+    if fixed[6] == 0 && fixed[7] == 0 {
+        if !is_v4 {
+            return None;
+        }
+    } else if segment_sum(addresses, 17, &datagram[..len as usize]) != 65535 {
+        return None;
+    }
+    Some(Header {
+        source_port: u16::from_be_bytes([fixed[0], fixed[1]]),
+        destination_port: u16::from_be_bytes([fixed[2], fixed[3]]),
+        len,
+    })
+}
+
+/// Writes the header that goes before `payload`, with the checksum of both.
+pub fn emit(addresses: &Addresses, header: &Header, payload: &[u8]) -> [u8; 8]
+    requires { spec.Encodes header.now payload.now }
+    ensures { result ≡ spec.encode addresses.now header.now payload.now }
+{
+    let [s0, s1] = header.source_port.to_be_bytes();
+    let [d0, d1] = header.destination_port.to_be_bytes();
+    let [l0, l1] = header.len.to_be_bytes();
+    let front = add(pseudo_sum(addresses, 17, header.len), sum(&[s0, s1, d0, d1, l0, l1, 0, 0]));
+    let computed = 65535 - add(front, sum(payload));
+    let sent = if computed == 0 { 65535 } else { computed };
+    let [c0, c1] = sent.to_be_bytes();
+    [s0, s1, d0, d1, l0, l1, c0, c1]
+}
