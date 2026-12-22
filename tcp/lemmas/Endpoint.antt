@@ -4,23 +4,30 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleGenerated.Prelude use Err, Ok, inl, inr, ◌≢◌, ◌⊎◌
-from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
+from Rattle.tcp.specs.Lemmas.Machine use near
+from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion, largest_flight
 from Rattle.tcp.specs.Endpoint use
-    Begins, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, resets, same, says, sends, header_len, is_following, is_waiting, text_at, window_of
+    Agrees, Arrived, IsSound, Begins, Follows, IsReset, IsSize, Nexts, Offers, Reads, Rests, Sending, Sound, Speaks, Tells, gives_up, opens, quiet, drops, steps, resets, same, says, sends, has_ended, header_len, is_following, is_waiting, text_at, window_of
 from Rattle.tcp.specs.Seq use min
-from Rattle.tcp.specs.Receive use Consumes, Puts, Starts as StartsReceive, Within
-from Rattle.tcp.specs.Send use Advances, Frees as FreesSend, Holds as HoldsSent
-from Rattle.tcp.specs.State use Becomes, Fills, Frees, Is, Listens, Synchronized, Sends, Tcb, Valid, accepts, is_some, is_time_wait, largest_window, max, may_send, may_send_fin, one, opened, closed
+from Rattle.tcp.specs.Receive use Consumes, Forgets, Holds as HoldsReceived, Puts, Sound as IsSoundReceive, Starts as StartsReceive, Within
+from Rattle.tcp.specs.Send use Advances, Frees as FreesSend, Holds as HoldsSent, Sound as IsSoundSend
+from Rattle.tcp.specs.State use Arrives, Near, Becomes, Fills, Frees, Is, Listens, Step, Synchronized, Sends, Tcb, Valid, accepts, is_some, is_time_wait, largest_window, max, may_send, may_send_fin, one, opened, closed, is_receiving,
+    closed-refuses, sent-wrong_ack, sent-reset, sent-reset_without_ack, sent-malformed, sent-synchronized,
+    sent-other, not_acceptable, exact_reset, inexact_reset, exact_malformed, inexact_malformed,
+    unexpected_syn, no_ack, received-wrong_ack, wrong_ack, finished, proceeds, segment
 from Rattle.tcp.specs.State use Segment as Arrival
 from Rattle.tcp.specs.Timer use Needs, answered
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
-    Closed, Loss, Nothing, Open, SynReceived, SynSent,
-    congestion-Congestion as Congestion, endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint,
-    endpoint-Segment as Segment, endpoint-Stamps as Stamps, receive-Receive as Receive, receive-Run as Run, send-Send as Send, seq-Part as Part, state-Connection as Connection, state-Terms as Terms,
+    CloseWait, Closed, Closing, Established, FinWait1, FinWait2, LastAck, Loss, Nothing, Open, SynReceived, SynSent, TimeWait,
+    state-State as State, timer-Settings as Settings,
+    congestion-Congestion as Congestion, endpoint-Answer as Answer, endpoint-Config as Config, endpoint-Endpoint as Endpoint, endpoint-Notices as Notices,
+    endpoint-Segment as Segment, endpoint-Stamps as Stamps, receive-Receive as Receive, receive-Run as Run, send-Send as Send, seq-Part as Part, state-Connection as Connection, state-Outcome as Outcome, state-Terms as Terms,
     timer-Timer as Timer
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from Rattle.wire.types use tcp-Header as Header
 from std.List use List
+from native.List use length
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from native.Bits use two-pow-le-two-pow
@@ -57,6 +64,15 @@ pub record Reopens (c : Config) (old new : Endpoint) : Type 0 where
 abbrev pub room_for : Connection → Part → ℕ
 room_for c part = c.receive_window + cond (eqb part.at 0) part.keep 0
 
+-- What `take` may take for granted.
+pub record MayTake (incoming : ℕ) (y : Endpoint) (part : Part) (text : List ℕ) : Type 0 where
+  pub sound : IsSoundReceive incoming y.receive
+  pub here : part.skip + part.keep ≤ length text
+  pub room : part.at + part.keep ≤ room_for y.connection part
+  pub free : room_for y.connection part + y.receive.len ≤ incoming
+  pub waiting : Within (room_for y.connection part) y.receive.runs
+  pub receiving : (is_receiving y.connection.state ≡ true) ⊎ ((y.receive.has_runs ≡ false) × (part.at ≡ 0))
+
 -- Only the receive buffer and RCV.NXT move, together.
 pub record Takes (old new : Endpoint) (ring ring' : List ℕ) (part : Part) (text : List ℕ) (more : ℕ) : Type 0 where
   pub puts : Puts old.receive new.receive ring ring' part text more
@@ -67,6 +83,15 @@ pub record Takes (old new : Endpoint) (ring ring' : List ℕ) (part : Part) (tex
 -- What congestion control promises for numbers that count from SND.UNA.
 abbrev pub IsBehind : (c : Congestion) → (flight : ℕ) → Type 0
 IsBehind c flight = c.phase ≢ Open → c.recover ≤ flight
+
+-- What `progress` may take for granted.
+pub record MayCount (c : Config) (outgoing : ℕ) (x : Endpoint) (count acked : ℕ) (was_opening : Bool) : Type 0 where
+  pub send : IsSoundSend outgoing x.send × (acked ≤ x.send.sent)
+  pub timer : IsSoundTimer c.timers x.timer
+  pub congestion : IsSoundCongestion x.congestion
+  pub few : count ≤ largest_flight
+  pub tcb : HasTcb x.connection
+  pub opening : was_opening ≡ true → x.congestion.phase ≡ Open
 
 pub record Progresses (c : Config) (outgoing : ℕ) (old new : Endpoint) (count acked : ℕ) : Type 0 where
   pub same : SameConnection old new × (new.receive ≡ old.receive) × (new.stamps.is_on ≡ old.stamps.is_on)
@@ -246,7 +271,7 @@ consumed-sound c incoming outgoing e d r count t t' s took few is does =
     receive = took.sound;
     early = grind only (s.early, does, len);
     room = grind only (s.room, len, few);
-    wide = grind only (s.wide, s.receive.small, len, few, valid);
+    wide = grind only (s.wide, s.receive.small, len, few, valid, does);
     waiting = rw took.runs (within-more t.rcv_wnd t'.rcv_wnd e.receive.runs s.waiting (grind only (len, valid)));
     congestion = s.congestion;
     mss = grind only (s.mss, does);
@@ -490,7 +515,7 @@ pub closed-sound : (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (d : Co
     → Sound c incoming outgoing e t → Is d (closed t) → Sound c incoming outgoing (with_received e d e.receive) (closed t)
 closed-sound c incoming outgoing e d t was is = record {
   is = is; send = was.send; sent = was.sent; last = was.last; receive = was.receive; early = grind; room = was.room;
-  wide = was.wide; waiting = was.waiting; congestion = was.congestion; mss = was.mss; recover = was.recover;
+  wide = λ _ lives. absurd (lives refl); waiting = was.waiting; congestion = was.congestion; mss = was.mss; recover = was.recover;
   opening = was.opening; timer = was.timer; stamps = was.stamps;
 }
 
@@ -663,3 +688,672 @@ pub nexts-none : (c : Config) (incoming outgoing : ℕ) (e m : Endpoint) (t u : 
 nexts-none c incoming outgoing e m t u is rests = record {
   sound = is.sound; does = is.does; ours = is.ours; theirs = is.sides.0; fits = grind; what = rests
 }
+
+-- ---- What arrives: what the state machine's step means for the buffers
+
+abbrev pub Texts : (t t' : Tcb) → Outcome → Type 0
+Texts t t' out =
+    (text_at t + out.acked ≡ text_at t') × (t.una ≤ t'.una) × (t'.una ≤ t'.nxt) × (t'.nxt ≡ t.nxt) × (t'.iss ≡ t.iss)
+      × (t'.fin_sent ≡ t.fin_sent)
+
+pub texts : (t : Tcb) (g : Arrival) (t' : Tcb) (out : Outcome) → Valid t → Step t g t' out
+    → Texts t t' out
+texts t g t' out valid (closed-refuses state same_t is) = grind
+texts t g t' out valid (sent-wrong_ack state has wrong same_t is) = grind
+texts t g t' out valid (sent-reset state has right rst same_t is) = grind
+texts t g t' out valid (sent-reset_without_ack state has rst same_t is) = grind
+texts t g t' out valid (sent-malformed state right rst is_syn bad same_t is) = grind
+texts t g t' out valid (sent-synchronized options state right rst is_syn good does is) = grind
+texts t g t' out valid (sent-other state right rst no_syn same_t is) = grind
+texts t g t' out valid (not_acceptable sync out_of same_t is) = grind
+texts t g t' out valid (exact_reset sync ok rst next same_t is) = grind
+texts t g t' out valid (inexact_reset sync ok rst next same_t is) = grind
+texts t g t' out valid (exact_malformed passes bad next same_t is) = grind
+texts t g t' out valid (inexact_malformed passes bad next same_t is) = grind
+texts t g t' out valid (unexpected_syn passes good is_syn same_t is) = grind
+texts t g t' out valid (no_ack passes no_flag same_t is) = grind
+texts t g t' out valid (received-wrong_ack passes has state wrong same_t is) = grind
+texts t g t' out valid (wrong_ack passes has state wrong same_t is) = grind
+texts t g t' out valid (finished passes has state ok ends does is) = grind
+texts t g t' out valid (proceeds passes has right ok u lives does receives ignores told) = grind
+
+-- How many bytes of the part are in order.
+abbrev pub in_order : Part → ℕ
+in_order part = cond (eqb part.at 0) part.keep 0
+
+-- `keep` bytes of the text are taken, from `at` beyond RCV.NXT on.
+pub record Kept (t : Tcb) (g : Arrival) (t' : Tcb) (out : Outcome) : Type 0 where
+  pub after : (is_following t.state ≡ true) × (has_ended t.state ≡ false) × (is_following t'.state ≡ true)
+  pub skip : (out.part.skip ≡ t.rcv - g.seq) × (out.part.at ≡ g.seq - t.rcv)
+  pub here : (out.part.skip + out.part.keep ≤ g.len) × (out.part.at + out.part.keep ≤ t.rcv_wnd)
+  pub receiving : (is_receiving t'.state ≡ true) ⊎ ((out.peer_closed ≡ true) × (out.part.at ≡ 0))
+
+pub record Moved (t : Tcb) (g : Arrival) (t' : Tcb) (out : Outcome) : Type 0 where
+  pub rcv : t'.rcv ≡ t.rcv + in_order out.part + one out.peer_closed
+  pub rcv_wnd : t'.rcv + t'.rcv_wnd ≡ t.rcv + t.rcv_wnd
+  pub terms : t'.terms ≡ t.terms
+  pub follows : is_following t'.state ≡ true → is_following t.state ≡ true
+  pub ended : is_following t'.state ≡ true → one (has_ended t'.state) ≡ one (has_ended t.state) + one out.peer_closed
+  pub stays : t'.state ≢ SynSent
+  pub kept : 0 < out.part.keep → Kept t g t' out
+
+pub moved : (t : Tcb) (g : Arrival) (t' : Tcb) (out : Outcome) → (Valid t × (t.state ≢ SynSent)) → Step t g t' out
+    → Moved t g t' out
+moved t g t' out valid (closed-refuses state same_t is) = grind
+moved t g t' out valid (sent-wrong_ack state has wrong same_t is) = grind
+moved t g t' out valid (sent-reset state has right rst same_t is) = grind
+moved t g t' out valid (sent-reset_without_ack state has rst same_t is) = grind
+moved t g t' out valid (sent-malformed state right rst is_syn bad same_t is) = grind
+moved t g t' out valid (sent-synchronized options state right rst is_syn good does is) = grind
+moved t g t' out valid (sent-other state right rst no_syn same_t is) = grind
+moved t g t' out valid (not_acceptable sync out_of same_t is) = grind
+moved t g t' out valid (exact_reset sync ok rst next same_t is) = grind
+moved t g t' out valid (inexact_reset sync ok rst next same_t is) = grind
+moved t g t' out valid (exact_malformed passes bad next same_t is) = grind
+moved t g t' out valid (inexact_malformed passes bad next same_t is) = grind
+moved t g t' out valid (unexpected_syn passes good is_syn same_t is) = grind
+moved t g t' out valid (no_ack passes no_flag same_t is) = grind
+moved t g t' out valid (received-wrong_ack passes has state wrong same_t is) = grind
+moved t g t' out valid (wrong_ack passes has state wrong same_t is) = grind
+moved t g t' out valid (finished passes has state ok ends does is) = grind
+moved t g t' out valid (proceeds passes has right ok u lives does receives ignores told) = grind
+
+-- The endpoint once the state machine has seen the segment, after a peer's SYN and the end of what waits behind a FIN.
+abbrev pub with_arrived : Endpoint → Connection → Receive → Endpoint
+with_arrived = with_received
+
+-- Its part of the invariant that `t`, the state from before the segment, has nothing to say about any more.
+pub record Heeds (c : Config) (incoming : ℕ) (e x : Endpoint) (t u : Tcb) (out : Outcome) : Type 0 where
+  pub is : Is x.connection u
+  pub send : x.send ≡ e.send
+  pub texts : Texts t u out
+  pub receive : IsSoundReceive incoming x.receive
+  pub early : u.state ≡ SynSent → x.receive.len ≡ 0
+  pub congestion : IsSoundCongestion x.congestion
+  pub mss : x.congestion.mss + 12 * one u.terms.timestamps ≤ c.mss
+  pub recover : IsBehind x.congestion (t.nxt - t.una)
+  pub opening : t.una ≡ t.iss → x.congestion.phase ≡ Open
+  pub timer : IsSoundTimer c.timers x.timer
+  pub stamps : x.stamps.is_on ≡ true → u.terms.timestamps ≡ true
+
+-- Before the text is stored.
+pub record Ready (c : Config) (incoming : ℕ) (e x : Endpoint) (t u : Tcb) (out : Outcome) : Type 0 where
+  pub heeds : Heeds c incoming e x t u out
+  pub part : 0 < out.part.keep → (t.state ≢ SynSent)
+  pub room : room_for x.connection out.part + x.receive.len ≤ incoming
+  pub wide : has_ended u.state ≡ false → u.state ≢ Closed → incoming ≤ room_for x.connection out.part + x.receive.len + 16384
+  pub waiting : Within (room_for x.connection out.part) x.receive.runs
+  pub alone : out.peer_closed ≡ true → x.receive.has_runs ≡ false
+  pub len : t.state ≢ SynSent → x.receive.len ≡ e.receive.len
+  pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (read : ℕ) (ring : List ℕ)
+    → HoldsReceived stream read e.receive ring → HoldsReceived stream read x.receive ring
+  pub begins : t.state ≡ SynSent → u.state ≢ SynSent → u.state ≢ Closed
+    → StartsReceive x.connection.expected x.receive
+
+-- The receive buffer once `forget` has or hasn't been called.
+abbrev pub Forgotten : Outcome → (old new : Receive) → Type 0
+Forgotten out old new = ((out.peer_closed ≡ true) × Forgets old new) ⊎ ((out.peer_closed ≡ false) × (new ≡ old))
+
+pub ready : (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (d : Connection) (r : Receive) (t u : Tcb) (g : Arrival) (out : Outcome)
+    → Sound c incoming outgoing e t → t.state ≢ SynSent → Is d u → Step t g u out → Forgotten out e.receive r
+    → Ready c incoming e (with_received e d r) t u out
+ready c incoming outgoing e d r t u g out was old is step forgotten =
+  let valid = was.is.valid in
+  let does = moved t g u out (valid, old) step in
+  let same : (r.len ≡ e.receive.len) × (r.next ≡ e.receive.next) = grind only (forgotten) in
+  let room : room_for d out.part + one out.peer_closed ≡ t.rcv_wnd = grind only (does.rcv, does.rcv_wnd, is.rcv_wnd) in
+  record {
+    heeds = record {
+      is = is;
+      send = refl;
+      texts = texts t g u out valid step;
+      receive = sound-of forgotten;
+      early = λ new. absurd (does.stays new);
+      congestion = was.congestion;
+      mss = grind only (was.mss, does.terms);
+      recover = was.recover;
+      opening = was.opening;
+      timer = was.timer;
+      stamps = grind only (was.stamps, does.terms);
+    };
+    part = λ _. old;
+    room = grind only (was.room, same, room);
+    wide = grind only (was.wide, same, room, does.ended, does.follows, does.stays);
+    waiting = waiting-of forgotten room;
+    alone = grind only (forgotten);
+    len = λ _. same.0;
+    theirs = λ _. holds-of forgotten;
+    begins = λ new. absurd (old new);
+  }
+  where
+    sound-of : Forgotten out e.receive r → IsSoundReceive incoming r
+    sound-of (inl (_, forgets)) = forgets.sound incoming was.receive
+    sound-of (inr (_, same_r)) = rw same_r was.receive
+    waiting-of : Forgotten out e.receive r → room_for d out.part + one out.peer_closed ≡ t.rcv_wnd → Within (room_for d out.part) r.runs
+    waiting-of (inl (_, forgets)) _ = λ k low busy. absurd (omega (forgets.none.1 k low, busy))
+    waiting-of (inr (open_still, same_r)) room = rw same_r (within-more t.rcv_wnd _ e.receive.runs was.waiting (grind only (room, open_still)))
+    holds-of : Forgotten out e.receive r → (stream : ℕ → ℕ) (read : ℕ) (ring : List ℕ)
+        → HoldsReceived stream read e.receive ring → HoldsReceived stream read r ring
+    holds-of (inl (_, forgets)) = forgets.holds
+    holds-of (inr (_, same_r)) = λ stream read ring holds. rw same_r holds
+
+-- The same after a segment in SYN-SENT.
+abbrev pub AfterOpens : Config → (old new : Endpoint) → Type 0
+AfterOpens c old new =
+    ((new ≡ old) × ((old.connection.state ≡ SynSent) ⊎ (old.connection.state ≡ Closed)))
+    ⊎ ((old.connection.state ≢ SynSent) × (old.connection.state ≢ Closed) × Reopens c old new)
+
+pub opening-step : (t : Tcb) (g : Arrival) (t' : Tcb) (out : Outcome) → (Valid t × (t.state ≡ SynSent)) → Step t g t' out
+    → (out.part.keep ≡ 0) × (out.peer_closed ≡ false) × (t'.rcv_wnd ≡ t.rcv_wnd) × (t'.state ≡ SynSent ⊎ t'.state ≡ Closed → t'.terms ≡ t.terms)
+      × (t'.state ≢ SynSent → t'.state ≢ Closed → (t'.rcv ≡ g.seq + 1) × (is_following t'.state ≡ true) × (has_ended t'.state ≡ false))
+opening-step t g t' out valid (closed-refuses state same_t is) = grind
+opening-step t g t' out valid (sent-wrong_ack state has wrong same_t is) = grind
+opening-step t g t' out valid (sent-reset state has right rst same_t is) = grind
+opening-step t g t' out valid (sent-reset_without_ack state has rst same_t is) = grind
+opening-step t g t' out valid (sent-malformed state right rst is_syn bad same_t is) = grind
+opening-step t g t' out valid (sent-synchronized options state right rst is_syn good does is) = grind
+opening-step t g t' out valid (sent-other state right rst no_syn same_t is) = grind
+opening-step t g t' out valid (not_acceptable sync out_of same_t is) = grind
+opening-step t g t' out valid (exact_reset sync ok rst next same_t is) = grind
+opening-step t g t' out valid (inexact_reset sync ok rst next same_t is) = grind
+opening-step t g t' out valid (exact_malformed passes bad next same_t is) = grind
+opening-step t g t' out valid (inexact_malformed passes bad next same_t is) = grind
+opening-step t g t' out valid (unexpected_syn passes good is_syn same_t is) = grind
+opening-step t g t' out valid (no_ack passes no_flag same_t is) = grind
+opening-step t g t' out valid (received-wrong_ack passes has state wrong same_t is) = grind
+opening-step t g t' out valid (wrong_ack passes has state wrong same_t is) = grind
+opening-step t g t' out valid (finished passes has state ok ends does is) = grind
+opening-step t g t' out valid (proceeds passes has right ok u lives does receives ignores told) = grind
+
+no-runs : {first room : ℕ} {r : Receive} → StartsReceive first r → Within room r.runs
+no-runs starts k low busy = absurd (omega ((starts.sound 1 omega omega).within k low busy, starts.empty))
+
+pub ready-opening : (c : Config) (incoming outgoing : ℕ) (e x : Endpoint) (d : Connection) (t u : Tcb) (g : Arrival) (out : Outcome)
+    → Sound c incoming outgoing e t → t.state ≡ SynSent → Is d u → Step t g u out → AfterOpens c (with_received e d e.receive) x
+    → Ready c incoming e x t u out
+ready-opening c incoming outgoing e x d t u g out was new is step (inl (same_x, state)) =
+  let valid = was.is.valid in
+  let does = opening-step t g u out (valid, new) step in
+  rw same_x (record {
+    heeds = record {
+      is = is; send = refl; texts = texts t g u out valid step; receive = was.receive; early = λ _. was.early new;
+      congestion = was.congestion;
+      mss = grind only (was.mss, does, state, is.state);
+      recover = was.recover; opening = was.opening; timer = was.timer;
+      stamps = grind only (was.stamps, does, state, is.state);
+    };
+    part = grind only (does);
+    room = grind only (was.room, does, is.rcv_wnd);
+    wide = grind only (was.wide, does, is.rcv_wnd, new);
+    waiting = within-more t.rcv_wnd _ e.receive.runs was.waiting (grind only (does, is.rcv_wnd));
+    alone = grind only (does);
+    len = λ old. absurd (old new);
+    theirs = λ old. absurd (old new);
+    begins = grind only (state, is.state);
+  })
+ready-opening c incoming outgoing e x d t u g out was new is step (inr (opened_, lives, anew)) =
+  let valid = was.is.valid in
+  let does = opening-step t g u out (valid, new) step in
+  let size : (0 < incoming) × (incoming ≤ 1073741824) = (omega was.receive.start, was.receive.small) in
+  let is-x : x.connection ≡ d = anew.same.0 in
+  let receive = anew.receive.sound incoming size.0 size.1 in
+  let empty = anew.receive.empty in
+  let window : t.rcv_wnd ≡ room_for d out.part = grind only (does, is.rcv_wnd) in
+  record {
+    heeds = record {
+      is = rw is-x is; send = anew.same.1; texts = texts t g u out valid step; receive = receive; early = λ _. empty;
+      congestion = anew.congestion.0;
+      mss = grind only (anew.mss, is.terms);
+      recover = λ busy. absurd (busy anew.congestion.1);
+      opening = λ _. anew.congestion.1;
+      timer = rw anew.same.2 was.timer;
+      stamps = grind only (anew.stamps, is.terms);
+    };
+    part = grind only (does);
+    room = rw is-x (grind only (was.room, window, empty));
+    wide = rw is-x (grind only (was.wide, was.early, window, empty, new));
+    waiting = no-runs anew.receive;
+    alone = grind only (does);
+    len = λ old. absurd (old new);
+    theirs = λ old. absurd (old new);
+    begins = λ _ _ _. rw is-x anew.receive;
+  }
+
+-- Once the text is stored.
+pub record Stored (c : Config) (incoming : ℕ) (e x : Endpoint) (ring ring' : List ℕ) (t : Tcb) (g : Arrival) (text : List ℕ)
+    (out : Outcome) (more : ℕ) (u v : Tcb) : Type 0 where
+  pub fills : Fills (more - in_order out.part) u v
+  pub heeds : Heeds c incoming e x t v out
+  pub room : v.rcv_wnd + x.receive.len ≤ incoming
+  pub wide : has_ended v.state ≡ false → v.state ≢ Closed → incoming ≤ v.rcv_wnd + x.receive.len + 16384
+  pub waiting : Within v.rcv_wnd x.receive.runs
+  pub readable : t.state ≢ SynSent → x.receive.len ≡ e.receive.len + more
+  pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (read : ℕ)
+    → Follows stream read e ring t → Agrees stream g.seq text → Follows stream read x ring' v
+  pub begins : t.state ≡ SynSent → v.state ≢ SynSent → v.state ≢ Closed
+    → (v.rcv ≡ g.seq + 1) × ((stream : ℕ → ℕ) → Follows stream v.rcv x ring' v)
+
+pub stored-none : (c : Config) (incoming : ℕ) (e x : Endpoint) (ring : List ℕ) (t : Tcb) (g : Arrival) (text : List ℕ)
+      (out : Outcome) (u : Tcb)
+    → Ready c incoming e x t u out → Valid t → Step t g u out → out.part.keep ≡ 0
+    → Stored c incoming e x ring ring t g text out 0 u u
+stored-none c incoming e x ring t g text out u is valid step none-kept =
+  let heeds = is.heeds in
+  let window : room_for x.connection out.part ≡ u.rcv_wnd = grind only (none-kept, heeds.is.rcv_wnd) in
+  record {
+    fills = grind only (none-kept);
+    heeds = heeds;
+    room = grind only (is.room, window);
+    wide = grind only (is.wide, window);
+    waiting = within-more _ u.rcv_wnd x.receive.runs is.waiting (omega window);
+    readable = grind only (is.len);
+    theirs = λ old stream read follows _.
+      let does = moved t g u out (valid, old) step in
+      record {
+        holds = is.theirs old stream read ring follows.holds;
+        next = grind only (follows.next, is.len old, does.rcv, does.follows, does.ended, none-kept);
+      };
+    begins = λ new lives here.
+      let does = opening-step t g u out (valid, new) step in
+      let starts = is.begins new lives here in
+      ((does.4 lives here).0, λ stream. record {
+        holds = record {
+          next = grind only (starts.next, starts.empty, heeds.is.rcv);
+          ready = λ n low. absurd (omega (low, starts.empty));
+          early = λ k i low busy. absurd (omega (no-runs {room = 0} starts k low (omega busy)));
+        };
+        next = grind only (does.4 lives here, starts.empty);
+      });
+  }
+
+pub stored : (c : Config) (incoming : ℕ) (e y x : Endpoint) (ring ring' : List ℕ) (t : Tcb) (g : Arrival) (text : List ℕ)
+      (out : Outcome) (more : ℕ) (u : Tcb)
+    → Ready c incoming e y t u out → Valid t → Step t g u out → 0 < out.part.keep → g.len ≡ length text → length ring ≡ incoming
+    → Takes y x ring ring' out.part text more
+    → (v : Tcb) × Stored c incoming e x ring ring' t g text out more u v
+stored c incoming e y x ring ring' t g text out more u is valid step some-kept len size takes =
+  let heeds = is.heeds in
+  let old = is.part some-kept in
+  let does = moved t g u out (valid, old) step in
+  let kept = does.kept some-kept in
+  let puts = takes.puts in
+  let after = takes.fills u heeds.is in
+  let v = after.0 in
+  let fills = after.2 in
+  let least : in_order out.part ≤ more = grind only (puts.in_order) in
+  let window : room_for y.connection out.part ≡ u.rcv_wnd + in_order out.part = grind only (heeds.is.rcv_wnd) in
+  let inside : out.part.at + out.part.keep ≤ room_for y.connection out.part =
+    grind only (window, kept.here, does.rcv, does.rcv_wnd, kept.receiving, does.ended, kept.after) in
+  let within = puts.within (room_for y.connection out.part) inside is.waiting in
+  let left : v.rcv_wnd ≡ room_for y.connection out.part - more = grind only (window, fills, least) in
+  (v, record {
+    fills = fills;
+    heeds = record {
+      is = after.1;
+      send = takes.same.0 ∙ heeds.send;
+      texts = grind only (heeds.texts, fills);
+      receive = subst (λ n. IsSoundReceive n x.receive) size puts.sound;
+      early = grind only (does.stays, fills);
+      congestion = rw takes.same.1 heeds.congestion;
+      mss = grind only (heeds.mss, takes.same, fills);
+      recover = rw takes.same.1 heeds.recover;
+      opening = rw takes.same.1 heeds.opening;
+      timer = rw takes.same.2 heeds.timer;
+      stamps = grind only (heeds.stamps, takes.same, fills);
+    };
+    room = grind only (is.room, left, within.0, puts.len);
+    wide = grind only (is.wide, left, within.0, puts.len, fills);
+    waiting = rw left within.1;
+    readable = λ _. puts.len ∙ ap (λ n. n + more) (is.len old);
+    theirs = λ _ stream read follows agrees.
+      let at : read + e.receive.len ≡ t.rcv = grind only (follows.next, kept.after) in
+      record {
+        holds = puts.holds stream read (is.theirs old stream read ring follows.holds)
+          (λ i low.
+            let lies : out.part.skip + i < length text = omega (kept.here, len, low) in
+            let place : read + y.receive.len + (out.part.at + i) ≡ g.seq + (out.part.skip + i) = grind only (at, is.len old, kept.skip, some-kept) in
+            agrees (out.part.skip + i) lies ∙ ap stream (sym place));
+        next = grind only (at, follows.next, puts.len, is.len old, does.rcv, does.ended, fills, least, kept.after);
+      };
+    begins = λ new. absurd (old new);
+  })
+
+-- What `progress`, `repeated` or neither makes of it. `count` is how far SND.UNA has moved.
+pub data Counts (c : Config) (outgoing : ℕ) (old new : Endpoint) (count acked : ℕ) : Type 0 where
+  progressed : 0 < count → Progresses c outgoing old new count acked → Counts c outgoing old new count acked
+  heard_again : count ≡ 0 → Repeats old new → Counts c outgoing old new count acked
+  neither : count ≡ 0 → new ≡ old → Counts c outgoing old new count acked
+
+pub repeats-none : (e : Endpoint) → IsSoundCongestion e.congestion → Repeats e e
+repeats-none e sound = record {
+  same = grind; congestion = (sound, refl); ordinary = λ _. refl; recover = λ t is behind. behind
+}
+
+pub count-is : (c : Config) (incoming : ℕ) (e x : Endpoint) (d : Connection) (t v : Tcb) (out : Outcome) (count : ℕ)
+    → Is d t → Heeds c incoming e x t v out
+    → (count + d.unacked) % 4294967296 ≡ x.connection.unacked % 4294967296 → count < 4294967296
+    → (count ≡ v.una - t.una) × (count ≤ 1073725441)
+count-is c incoming e x d t v out count was heeds low small =
+  let valid = was.valid in
+  let positions = heeds.texts in
+  let moved_ : (t.una ≤ v.una) × (v.una ≤ t.una + 1073725441) = grind only (valid.in_flight, positions) in
+  (omega (low, small, was.una, heeds.is.una, moved_), omega (low, small, was.una, heeds.is.una, moved_))
+
+pub acked-few : (c : Config) (incoming outgoing : ℕ) (e x : Endpoint) (t v : Tcb) (out : Outcome)
+    → Sound c incoming outgoing e t → Heeds c incoming e x t v out
+    → out.acked ≤ e.send.sent
+acked-few c incoming outgoing e x t v out was heeds =
+  grind only (was.sent, heeds.texts, heeds.is.valid.suits, heeds.is.valid.sent, was.is.valid.suits, was.is.valid.sent)
+
+again-counted : (c : Config) (incoming outgoing : ℕ) (e x z : Endpoint) (t v : Tcb) (out : Outcome) (count : ℕ)
+    → Sound c incoming outgoing e t → Heeds c incoming e x t v out → count ≡ v.una - t.una → count ≡ 0 → Repeats x z
+    → IsSoundSend outgoing z.send × (z.send.len + out.acked ≡ e.send.len) × (z.send.sent + out.acked ≡ e.send.sent)
+      × ((stream : ℕ → ℕ) (ring : List ℕ) → length ring ≡ outgoing → Speaks stream e ring t → Speaks stream z ring v)
+      × ((z.connection ≡ x.connection) × (z.receive ≡ x.receive) × (z.stamps.is_on ≡ x.stamps.is_on))
+      × (IsSoundCongestion z.congestion × (z.congestion.mss ≡ x.congestion.mss) × IsBehind z.congestion (v.nxt - v.una)
+        × (v.una ≡ v.iss → z.congestion.phase ≡ Open))
+      × IsSoundTimer c.timers z.timer
+again-counted c incoming outgoing e x z t v out count was heeds is none_new repeats =
+  let positions = heeds.texts in
+  let una : v.una ≡ t.una = omega (is, none_new, positions.1) in
+  let acked : out.acked ≡ 0 = grind only (una, positions, was.is.valid.starts, was.is.valid.sent) in
+  let left : t.nxt - t.una ≡ v.nxt - v.una = grind only (una, positions) in
+  let send : z.send ≡ e.send = repeats.same.1.0 ∙ heeds.send in
+  let at : text_at t ≡ text_at v = grind only (positions.0, acked) in
+  (rw send was.send, grind only (send, acked), grind only (send, acked),
+    λ stream ring size holds.
+      subst (λ at. HoldsSent stream at z.send ring) at (rw send holds),
+    (repeats.same.0, repeats.same.1.1, repeats.same.3),
+    (repeats.congestion.0, repeats.congestion.1,
+      repeats.recover v heeds.is (subst (IsBehind x.congestion) left heeds.recover),
+      λ at. ap (λ g. g.phase) (repeats.ordinary (grind only (heeds.is.syn_acked, at))) ∙ heeds.opening (grind only (at, una, positions))),
+    rw repeats.same.2 heeds.timer)
+
+pub counted : (c : Config) (incoming outgoing : ℕ) (e x z : Endpoint) (t v : Tcb) (out : Outcome) (count : ℕ)
+    → Sound c incoming outgoing e t → Heeds c incoming e x t v out → count ≡ v.una - t.una → Counts c outgoing x z count out.acked
+    → IsSoundSend outgoing z.send × (z.send.len + out.acked ≡ e.send.len) × (z.send.sent + out.acked ≡ e.send.sent)
+      × ((stream : ℕ → ℕ) (ring : List ℕ) → length ring ≡ outgoing → Speaks stream e ring t → Speaks stream z ring v)
+      × ((z.connection ≡ x.connection) × (z.receive ≡ x.receive) × (z.stamps.is_on ≡ x.stamps.is_on))
+      × (IsSoundCongestion z.congestion × (z.congestion.mss ≡ x.congestion.mss) × IsBehind z.congestion (v.nxt - v.una)
+        × (v.una ≡ v.iss → z.congestion.phase ≡ Open))
+      × IsSoundTimer c.timers z.timer
+counted c incoming outgoing e x z t v out count was heeds is (progressed busy makes) =
+  let few = acked-few c incoming outgoing e x t v out was heeds in
+  let frees = makes.send in
+  let positions = heeds.texts in
+  let left : t.nxt - t.una ≡ v.nxt - v.una + count = grind only (is, positions, was.is.valid.sent) in
+  (frees.sound,
+    grind only (frees.len, heeds.send, few, was.send.sent),
+    grind only (frees.sent, heeds.send, few),
+    λ stream ring size holds.
+      subst (λ at. HoldsSent stream at z.send ring) positions.0 (frees.holds stream (text_at t) ring size (rw heeds.send holds)),
+    (makes.same.0, makes.same.1, makes.same.2),
+    (makes.congestion.0, makes.congestion.1,
+      makes.recover (v.nxt - v.una) (subst (IsBehind x.congestion) left heeds.recover),
+      grind only (is, busy, positions, was.is.valid.sent)),
+    makes.timer)
+counted c incoming outgoing e x z t v out count was heeds is (heard_again none_new repeats) =
+  again-counted c incoming outgoing e x z t v out count was heeds is none_new repeats
+counted c incoming outgoing e x z t v out count was heeds is (neither none_new same_x) =
+  again-counted c incoming outgoing e x z t v out count was heeds is none_new (rw same_x (repeats-none x heeds.congestion))
+
+pub arrived : (c : Config) (incoming outgoing : ℕ) (e x z w : Endpoint) (ring ring' : List ℕ) (t u v : Tcb) (h : Header) (text : List ℕ)
+      (seq ack : ℕ) (out : Outcome) (more count : ℕ)
+    → Sound c incoming outgoing e t → Step t (segment h (length text) seq ack) u out
+    → Stored c incoming e x ring ring' t (segment h (length text) seq ack) text out more u v
+    → count ≡ v.una - t.una → Counts c outgoing x z count out.acked
+    → Keeps z w → IsSoundTimer c.timers w.timer
+    → Arrived c incoming outgoing e w ring ring' h text (record {
+        readable = more; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed; reset = out.reset;
+        closed = out.closed;
+      }) t seq ack v
+arrived c incoming outgoing e x z w ring ring' t u v h text seq ack out more count was step is count-is_ counts keeps timer =
+  let heeds = is.heeds in
+  let positions = heeds.texts in
+  let all = counted c incoming outgoing e x z t v out count was heeds count-is_ counts in
+  let conn : w.connection ≡ x.connection = keeps.0 ∙ all.4.0 in
+  let send : w.send ≡ z.send = keeps.1.0 in
+  let receive : w.receive ≡ x.receive = keeps.1.1 ∙ all.4.1 in
+  let still_ : Sound c incoming outgoing w v = record {
+    is = rw conn heeds.is;
+    send = rw send all.0;
+    sent = rw send (grind only (positions, was.sent, all.2));
+    last = rw send (grind only (positions, was.last, all.1, all.2));
+    receive = rw receive heeds.receive;
+    early = rw receive heeds.early;
+    room = rw receive is.room;
+    wide = rw receive is.wide;
+    waiting = rw receive is.waiting;
+    congestion = rw keeps.2 all.5.0;
+    mss = rw keeps.2 (grind only (heeds.mss, all.5.1));
+    recover = rw keeps.2 all.5.2;
+    opening = rw keeps.2 all.5.3;
+    timer = timer;
+    stamps = λ on. heeds.stamps (sym all.4.2 ∙ sym keeps.3 ∙ on);
+  } in
+  record {
+    sound = still_;
+    does = steps u out _ step is.fills refl;
+    readable = λ old. rw receive (is.readable old);
+    acked = rw send all.1;
+    ours = λ stream ring size holds. rw send (all.3 stream ring size holds);
+    theirs = λ old stream read follows agrees.
+      let follows' = is.theirs old stream read follows agrees in
+      record { holds = rw receive follows'.holds; next = rw receive follows'.next };
+    begins = λ new lives here.
+      let starts = is.begins new lives here in
+      (starts.0, λ stream. record { holds = rw receive (starts.1 stream).holds; next = rw receive (starts.1 stream).next });
+  }
+
+-- ---- The same for the endpoint's numbers: whatever `t` they stand for
+
+-- A state and positions for the segment, of which there are always some.
+pub record Case (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (h : Header) : Type 0 where
+  pub tcb : Tcb
+  pub sound : Sound c incoming outgoing e tcb
+  pub seq : ℕ
+  pub ack : ℕ
+  pub nears : Near tcb.rcv h.sequence seq × Near tcb.una h.acknowledgment ack
+
+pub some-case : (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (h : Header) → IsSound c incoming outgoing e
+    → h.sequence < 4294967296 → h.acknowledgment < 4294967296 → Case c incoming outgoing e h
+some-case c incoming outgoing e h (t, was) small_seq small_ack =
+  let valid = was.is.valid in
+  let seq = near t.rcv h.sequence (omega valid.starts) small_seq in
+  let ack = near t.una h.acknowledgment (omega (valid.starts, valid.sent)) small_ack in
+  record { tcb = t; sound = was; seq = seq.0; ack = ack.0; nears = (seq.1, ack.1) }
+
+-- Once the state machine has seen the segment.
+abbrev pub Prepares : Config → (incoming outgoing : ℕ) → (e x : Endpoint) → Header → (len : ℕ) → Outcome → Type 0
+Prepares c incoming outgoing e x h len out =
+    (now : Case c incoming outgoing e h)
+    → (u : Tcb) × Step now.tcb (segment h len now.seq now.ack) u out × Ready c incoming e x now.tcb u out
+
+-- Once its text is stored.
+pub record After (c : Config) (incoming : ℕ) (e x : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ) (out : Outcome)
+    (more : ℕ) (t : Tcb) (seq ack : ℕ) : Type 0 where
+  pub arrived : Tcb
+  pub tcb : Tcb
+  pub step : Step t (segment h (length text) seq ack) arrived out
+  pub stored : Stored c incoming e x ring ring' t (segment h (length text) seq ack) text out more arrived tcb
+
+abbrev pub Settles : Config → (incoming outgoing : ℕ) → (e x : Endpoint) → (ring ring' : List ℕ) → Header → (text : List ℕ)
+    → Outcome → (more : ℕ) → Type 0
+Settles c incoming outgoing e x ring ring' h text out more =
+    (now : Case c incoming outgoing e h) → After c incoming e x ring ring' h text out more now.tcb now.seq now.ack
+
+decide-state : (s : State) → ((s ≡ SynSent) ⊎ (s ≡ Closed)) ⊎ ((s ≢ SynSent) × (s ≢ Closed))
+decide-state SynSent = inl (inl refl)
+decide-state Closed = inl (inr refl)
+decide-state SynReceived = inr (grind, grind)
+decide-state Established = inr (grind, grind)
+decide-state FinWait1 = inr (grind, grind)
+decide-state FinWait2 = inr (grind, grind)
+decide-state CloseWait = inr (grind, grind)
+decide-state Closing = inr (grind, grind)
+decide-state LastAck = inr (grind, grind)
+decide-state TimeWait = inr (grind, grind)
+
+-- How `x` came from `b`, whose connection has become `d`.
+pub data Learnt (c : Config) (b x : Endpoint) (d : Connection) : Type 0 where
+  opens_maybe : b.connection.state ≡ SynSent
+    → ((d.state ≡ SynSent) ⊎ (d.state ≡ Closed) → x ≡ with_received b d b.receive)
+    → (d.state ≢ SynSent → d.state ≢ Closed → Reopens c (with_received b d b.receive) x) → Learnt c b x d
+  goes_on : b.connection.state ≢ SynSent → x ≡ with_received b d b.receive → Learnt c b x d
+
+after-opens : (c : Config) (old x : Endpoint) → ((old.connection.state ≡ SynSent) ⊎ (old.connection.state ≡ Closed))
+        ⊎ ((old.connection.state ≢ SynSent) × (old.connection.state ≢ Closed))
+    → ((old.connection.state ≡ SynSent) ⊎ (old.connection.state ≡ Closed) → x ≡ old)
+    → (old.connection.state ≢ SynSent → old.connection.state ≢ Closed → Reopens c old x)
+    → AfterOpens c old x
+after-opens c old x (inl state) kept anew = inl (kept state, state)
+after-opens c old x (inr (lives, here)) kept anew = inr (lives, here, anew lives here)
+
+pub prepares : (c : Config) (incoming outgoing : ℕ) (b x : Endpoint) (d : Connection) (r : Receive) (h : Header) (len : ℕ) (out : Outcome)
+    → Arrives b.connection h len d out → Learnt c b x d → Forgotten out x.receive r
+    → Prepares c incoming outgoing b (with_received x x.connection r) h len out
+prepares c incoming outgoing b x d r h len out does learnt forgotten now =
+  let was = now.sound in
+  let after = does now.tcb was.is now.seq now.ack now.nears.0 now.nears.1 in
+  (after.0, after.2, at-once after.1 after.2 learnt forgotten)
+  where
+    at-once : {u : Tcb} → Is d u → Step now.tcb (segment h len now.seq now.ack) u out
+        → Learnt c b x d → Forgotten out x.receive r → Ready c incoming b (with_received x x.connection r) now.tcb u out
+    at-once {u} is step (goes_on old same_x) forgotten =
+      rw same_x (ready c incoming outgoing b d r now.tcb u _ out now.sound (λ new. old (now.sound.is.state ∙ new)) is step
+        (rw same_x at forgotten))
+    at-once {u} is step (opens_maybe new kept anew) forgotten =
+      let new_t = sym now.sound.is.state ∙ new in
+      let still_open = (opening-step now.tcb _ u out (now.sound.is.valid, new_t) step).1 in
+      let same_r : r ≡ x.receive = grind only (forgotten, still_open) in
+      rw same_r (ready-opening c incoming outgoing b x d now.tcb u _ out now.sound new_t is step
+        (after-opens c _ x (decide-state d.state) kept anew))
+
+pub settles-none : (c : Config) (incoming outgoing : ℕ) (e x : Endpoint) (ring : List ℕ) (h : Header) (text : List ℕ) (out : Outcome)
+    → Prepares c incoming outgoing e x h (length text) out → out.part.keep ≡ 0
+    → Settles c incoming outgoing e x ring ring h text out 0
+settles-none c incoming outgoing e x ring h text out prepared none-kept now =
+  let is = prepared now in
+  record {
+    arrived = is.0; tcb = is.0; step = is.1;
+    stored = stored-none c incoming e x ring now.tcb _ text out is.0 is.2 now.sound.is.valid is.1 none-kept;
+  }
+
+pub settles : (c : Config) (incoming outgoing : ℕ) (e y x : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ) (out : Outcome) (more : ℕ)
+    → Prepares c incoming outgoing e y h (length text) out → 0 < out.part.keep → length ring ≡ incoming
+    → Takes y x ring ring' out.part text more
+    → Settles c incoming outgoing e x ring ring' h text out more
+settles c incoming outgoing e y x ring ring' h text out more prepared some-kept size takes now =
+  let is = prepared now in
+  let after = stored c incoming e y x ring ring' now.tcb _ text out more is.0 is.2 now.sound.is.valid is.1 some-kept refl size takes in
+  record { arrived = is.0; tcb = after.0; step = is.1; stored = after.1 }
+
+pub may-take : (c : Config) (incoming outgoing : ℕ) (e y : Endpoint) (h : Header) (text : List ℕ) (out : Outcome)
+    → Case c incoming outgoing e h → Prepares c incoming outgoing e y h (length text) out → 0 < out.part.keep
+    → MayTake incoming y out.part text
+may-take c incoming outgoing e y h text out now prepared some-kept =
+  let after = prepared now in
+  let u = after.0 in
+  let is = after.2 in
+  let old = is.part some-kept in
+  let does = moved now.tcb _ u out (now.sound.is.valid, old) after.1 in
+  let kept = does.kept some-kept in
+  record {
+    sound = is.heeds.receive;
+    here = kept.here.0;
+    room = grind only (is.heeds.is.rcv_wnd, kept.here, does.rcv, does.rcv_wnd, kept.receiving, does.ended, kept.after);
+    free = is.room;
+    waiting = is.waiting;
+    receiving = grind only (kept.receiving, is.alone, is.heeds.is.state);
+  }
+
+pub arrives : (c : Config) (incoming outgoing : ℕ) (e x z w : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
+      (out : Outcome) (more count : ℕ)
+    → Settles c incoming outgoing e x ring ring' h text out more
+    → (count + e.connection.unacked) % 4294967296 ≡ x.connection.unacked % 4294967296 → count < 4294967296
+    → Counts c outgoing x z count out.acked → Keeps z w → IsSoundTimer c.timers w.timer
+    → (t : Tcb) → Sound c incoming outgoing e t → (seq ack : ℕ) → Near t.rcv h.sequence seq → Near t.una h.acknowledgment ack
+    → (t' : Tcb) × Arrived c incoming outgoing e w ring ring' h text (record {
+        readable = more; acked = out.acked; connected = out.connected; peer_closed = out.peer_closed; reset = out.reset;
+        closed = out.closed;
+      }) t seq ack t'
+arrives c incoming outgoing e x z w ring ring' h text out more count settled low small counts keeps timer t was seq ack near_seq near_ack =
+  let is = settled (record { tcb = t; sound = was; seq = seq; ack = ack; nears = (near_seq, near_ack) }) in
+  let moves = count-is c incoming e x e.connection t is.tcb out count was.is is.stored.heeds low small in
+  (is.tcb, arrived c incoming outgoing e x z w ring ring' t is.arrived is.tcb h text seq ack out more count was is.step is.stored moves.0
+    counts keeps timer)
+
+pub drops-old : (c : Config) (incoming outgoing : ℕ) (e w : Endpoint) (ring : List ℕ) (h : Header) (text : List ℕ) (t : Tcb) (seq ack : ℕ)
+    → Sound c incoming outgoing e t → Keeps e w → IsSoundTimer c.timers w.timer
+    → Arrived c incoming outgoing e w ring ring h text quiet t seq ack t
+drops-old c incoming outgoing e w ring h text t seq ack was keeps timer = record {
+  sound = kept-sound c incoming outgoing e w t was keeps timer;
+  does = drops refl refl;
+  readable = λ _. rw keeps.1.1 omega;
+  acked = rw keeps.1.0 omega;
+  ours = λ stream ring _ holds. rw keeps.1.0 holds;
+  theirs = λ _ stream read follows _. record { holds = rw keeps.1.1 follows.holds; next = rw keeps.1.1 follows.next };
+  begins = λ new lives. absurd (lives new);
+}
+
+-- PAWS has let the segment through, and `b` is `e` but for the timers.
+abbrev pub Passes : (e b : Endpoint) → Type 0
+Passes e b = (b ≡ e) ⊎ (Keeps e b × ((s : Settings) → IsSoundTimer s e.timer → IsSoundTimer s b.timer))
+
+pub passes-sound : (c : Config) (incoming outgoing : ℕ) (e b : Endpoint) (t : Tcb) → Passes e b
+    → Sound c incoming outgoing e t → Sound c incoming outgoing b t × SameBuffers e b
+passes-sound c incoming outgoing e b t (inl is) was = (rw is was, rw is (refl, refl))
+passes-sound c incoming outgoing e b t (inr keeps) was =
+  (kept-sound c incoming outgoing e b t was keeps.0 (keeps.1 c.timers was.timer), keeps.0.1)
+
+pub passes-case : (c : Config) (incoming outgoing : ℕ) (e b : Endpoint) (h : Header) → Passes e b → Case c incoming outgoing e h
+    → Case c incoming outgoing b h
+passes-case c incoming outgoing e b h passes now = record {
+  tcb = now.tcb; sound = (passes-sound c incoming outgoing e b now.tcb passes now.sound).0; seq = now.seq; ack = now.ack; nears = now.nears
+}
+
+pub arrived-from : (c : Config) (incoming outgoing : ℕ) (e b w : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
+      (n : Notices) (t : Tcb) (seq ack : ℕ) (t' : Tcb)
+    → SameBuffers e b → Arrived c incoming outgoing b w ring ring' h text n t seq ack t'
+    → Arrived c incoming outgoing e w ring ring' h text n t seq ack t'
+arrived-from c incoming outgoing e b w ring ring' h text n t seq ack t' alike is = record {
+  sound = is.sound;
+  does = is.does;
+  readable = λ old. is.readable old ∙ ap (λ r. r.len + n.readable) alike.1;
+  acked = is.acked ∙ ap (λ s. s.len) alike.0;
+  ours = λ stream ring size holds. is.ours stream ring size (rw alike.0 holds);
+  theirs = λ old stream read follows. is.theirs old stream read (record { holds = rw alike.1 follows.holds; next = rw alike.1 follows.next });
+  begins = is.begins;
+}
+
+pub may-count : (c : Config) (incoming outgoing : ℕ) (b x : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
+      (out : Outcome) (more count : ℕ) (was_opening : Bool)
+    → Case c incoming outgoing b h → Settles c incoming outgoing b x ring ring' h text out more
+    → (count + b.connection.unacked) % 4294967296 ≡ x.connection.unacked % 4294967296 → count < 4294967296
+    → was_opening ≡ not b.connection.syn_acked → MayCount c outgoing x count out.acked was_opening
+may-count c incoming outgoing b x ring ring' h text out more count was_opening now settled low small first =
+  let is = settled now in
+  let heeds = is.stored.heeds in
+  record {
+    send = rw heeds.send (now.sound.send, acked-few c incoming outgoing b x now.tcb is.tcb out now.sound heeds);
+    timer = heeds.timer;
+    congestion = heeds.congestion;
+    few = (count-is c incoming b x b.connection now.tcb is.tcb out count now.sound.is heeds low small).1;
+    tcb = (is.tcb, heeds.is);
+    opening = λ yes. heeds.opening (grind only (yes, first, now.sound.is.syn_acked, now.sound.is.valid.sent));
+  }
+
+pub counts-timer : (c : Config) (incoming outgoing : ℕ) (b x z : Endpoint) (ring ring' : List ℕ) (h : Header) (text : List ℕ)
+      (out : Outcome) (more count : ℕ)
+    → Case c incoming outgoing b h → Settles c incoming outgoing b x ring ring' h text out more
+    → (count + b.connection.unacked) % 4294967296 ≡ x.connection.unacked % 4294967296 → count < 4294967296
+    → Counts c outgoing x z count out.acked → IsSoundTimer c.timers z.timer
+counts-timer c incoming outgoing b x z ring ring' h text out more count now settled low small counts =
+  let is = settled now in
+  let heeds = is.stored.heeds in
+  let moves = count-is c incoming b x b.connection now.tcb is.tcb out count now.sound.is heeds low small in
+  (counted c incoming outgoing b x z now.tcb is.tcb out count now.sound heeds moves.0 counts).6
+
+pub keeps-both : (z y w : Endpoint) → Keeps z y → Keeps y w → Keeps z w
+keeps-both z y w first later =
+  (later.0 ∙ first.0, (later.1.0 ∙ first.1.0, later.1.1 ∙ first.1.1), later.2 ∙ first.2, later.3 ∙ first.3, later.4 ∙ first.4)

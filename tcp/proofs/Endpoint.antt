@@ -33,7 +33,18 @@ from Rattle.tcp.crate.needs use
     endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-goal,
     endpoint-impl-Endpoint-unusual-segment-2-requires-clause-tcb-goal,
     endpoint-impl-Endpoint-unusual-segment-in-Probe-requires-clause-tcb-goal,
+    endpoint-impl-Endpoint-heeds-returns-goal,
+    endpoint-impl-Endpoint-arrives-returns-then-not-is_current-goal,
+    endpoint-impl-Endpoint-arrives-answers-requires-clause-timer-goal,
+    endpoint-impl-Endpoint-arrives-returns-goal,
+    endpoint-impl-Endpoint-arrives-take-readable-requires-clause-may-goal,
+    endpoint-impl-Endpoint-arrives-progress-requires-clause-may-goal,
+    endpoint-impl-Endpoint-arrives-repeated-requires-goal,
     endpoint-window-returns-goal
+from Rattle.tcp.specs.Lemmas.Endpoint use
+    Counts, Forgotten, Keeps, Learnt, Passes, Prepares, Settles, arrived-from, arrives, counts-timer, drops-old, goes_on, heard_again,
+    keeps-both, may-count, may-take, neither, opens_maybe, passes-case, passes-sound, prepares, progressed, settles,
+    settles-none, some-case
 from Rattle.tcp.specs.Lemmas.Endpoint use IsAlike, IsReady, at-number, consumed, Passed, TimesOut, advances-none, due-sound, from-earlier, gives-up, heard, kept-sound, nexts, nexts-none, nothing-lost, passed-settle, passed-unusual, passed-usual, picks-new, picks-old, power, says-ack, says-text, stamped, still, window-is, without-answer
 from Rattle.tcp.specs.Endpoint use Accepts, IsReset, is_following, same
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
@@ -44,7 +55,7 @@ from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.specs.State use Becomes, Sends, Tcb, largest_window, may_send_fin, one, opened, segment
 from native.List use length
 from std.Bool use Bool, false, not, true, ◌&&◌
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub endpoint-window-returns {𝓁} : endpoint-window-returns-goal {𝓁}
 endpoint-window-returns known =
@@ -563,3 +574,214 @@ endpoint-impl-Endpoint-next-returns-then-has_news known = λ outgoing t was.
   (u, nexts c incoming outgoing e known.args.self.new known.segment-then-has_news.result t u
     (says-ack c incoming outgoing m.connection.next e m known.args.self.new known.segment-then-has_news.result t u
       settled.sides settled.sound settled.does settled.ours after (inl (sym settled.sound.is.nxt)) known.segment-then-has_news.ensures.value))
+
+-- ---- What arrives
+
+pub endpoint-impl-Endpoint-heeds-returns {𝓁} : endpoint-impl-Endpoint-heeds-returns-goal {𝓁}
+endpoint-impl-Endpoint-heeds-returns known = λ incoming outgoing.
+  let c = known.args.config.now in
+  let b = known.args.self.old in
+  let x = known.if-was_new.self in
+  let d = known.borrow-arrives.new in
+  let learnt : Learnt c b x d = elim known.if-was_new.branch [
+      | inl way ↦ rw way.self-is (opens_maybe (grind only (known.matches!match-state.branch, way.if-was_new.is)) way.opens.ensures.none
+          way.opens.ensures.opens)
+      | inr way ↦ goes_on (grind only (known.matches!match-state.branch, way.if-was_new.is)) way.self-is
+    ] in
+  let forgotten : Forgotten known.arrives-out.result x.receive known.if-peer_closed.self-receive = elim known.if-peer_closed.branch [
+      | inl way ↦ inl (way.if-peer_closed.is, rw way.self-receive-is way.forget.ensures.value)
+      | inr way ↦ inr (way.if-peer_closed.is, way.self-receive-is)
+    ] in
+  rw known.end-self (prepares c incoming outgoing b x d known.if-peer_closed.self-receive known.args.header.now known.args.len
+    known.arrives-out.result known.arrives-out.ensures.value learnt forgotten)
+
+pub endpoint-impl-Endpoint-arrives-returns-then-not-is_current {𝓁} : endpoint-impl-Endpoint-arrives-returns-then-not-is_current-goal {𝓁}
+endpoint-impl-Endpoint-arrives-returns-then-not-is_current known = λ t was seq ack _ _.
+  rw (known.end-self, known.end-incoming) (t, drops-old known.args.config.now (length known.args.incoming.old) known.args.outgoing
+    known.args.self.old known.borrow-is_current.new known.args.incoming.old known.args.header.now known.args.text.now t seq ack was
+    known.is_current.ensures.same (known.is_current.ensures.timer known.args.config.now.timers was.timer))
+
+pub endpoint-impl-Endpoint-arrives-take-readable-requires-clause-may {𝓁} : endpoint-impl-Endpoint-arrives-take-readable-requires-clause-may-goal {𝓁}
+endpoint-impl-Endpoint-arrives-take-readable-requires-clause-may known = 
+  let c = known.args.config.now in
+  let e = known.args.self.old in
+  let b = known.not-then-is_on.self in
+  let h = known.args.header.now in
+  let text = known.args.text.now in
+  let out = known.heeds-out.result in
+  let ring = known.args.incoming.old in
+  let incoming = length ring in
+  let outgoing = known.args.outgoing in
+  let passes : Passes e b = elim known.not-then-is_on.branch [
+      | inl way ↦ inl way.self-is
+      | inr way ↦ inr (rw way.self-is (way.is_current.ensures.same, way.is_current.ensures.timer))
+    ] in
+  let len : known.len-2.result ≡ length text = known.len-2.is ∙ known.len.ensures.value in
+  let prepared : Prepares c incoming outgoing b known.borrow-heeds.new h (length text) out =
+    subst (λ n. Prepares c incoming outgoing b known.borrow-heeds.new h n out) len (known.heeds-out.ensures.value incoming outgoing) in
+  let now = passes-case c incoming outgoing e b h passes (some-case c incoming outgoing e h known.requires.sound
+    known.ranges.header-sequence known.ranges.header-acknowledgment) in
+  let may = may-take c incoming outgoing b known.borrow-heeds.new h text out now prepared (omega known.if-keep-ne0.is) in
+  may
+
+pub endpoint-impl-Endpoint-arrives-progress-requires-clause-may {𝓁} : endpoint-impl-Endpoint-arrives-progress-requires-clause-may-goal {𝓁}
+endpoint-impl-Endpoint-arrives-progress-requires-clause-may known = 
+  let c = known.args.config.now in
+  let e = known.args.self.old in
+  let b = known.not-then-is_on.self in
+  let h = known.args.header.now in
+  let text = known.args.text.now in
+  let out = known.heeds-out.result in
+  let ring = known.args.incoming.old in
+  let incoming = length ring in
+  let outgoing = known.args.outgoing in
+  let passes : Passes e b = elim known.not-then-is_on.branch [
+      | inl way ↦ inl way.self-is
+      | inr way ↦ inr (rw way.self-is (way.is_current.ensures.same, way.is_current.ensures.timer))
+    ] in
+  let len : known.len-2.result ≡ length text = known.len-2.is ∙ known.len.ensures.value in
+  let prepared : Prepares c incoming outgoing b known.borrow-heeds.new h (length text) out =
+    subst (λ n. Prepares c incoming outgoing b known.borrow-heeds.new h n out) len (known.heeds-out.ensures.value incoming outgoing) in
+  let now = passes-case c incoming outgoing e b h passes (some-case c incoming outgoing e h known.requires.sound
+    known.ranges.header-sequence known.ranges.header-acknowledgment) in
+  let x = known.if-keep-ne0.self in
+  let settled : Settles c incoming outgoing b x ring known.if-keep-ne0.incoming h text out known.if-keep-ne0.readable =
+    elim known.if-keep-ne0.branch [
+      | inl way ↦ rw (way.self-is, way.incoming-is, way.readable-is) (settles c incoming outgoing b known.borrow-heeds.new way.borrow-take.new
+          ring way.borrow-take-then-keep-ne0.new h text out way.take-readable.result prepared (omega way.if-keep-ne0.is) refl
+          way.take-readable.ensures.value)
+      | inr way ↦ rw (way.self-is, way.incoming-is, way.readable-is) (settles-none c incoming outgoing b known.borrow-heeds.new
+          ring h text out prepared way.if-keep-ne0.is)
+    ] in
+  let count = known.wrapping_sub-count.result in
+  let may = may-count c incoming outgoing b x ring known.if-keep-ne0.incoming h text out known.if-keep-ne0.readable count
+    known.was_opening.result now settled known.wrapping_sub-count.ensures.low_bits known.wrapping_sub-count.range known.was_opening.is in
+  may
+
+pub endpoint-impl-Endpoint-arrives-repeated-requires {𝓁} : endpoint-impl-Endpoint-arrives-repeated-requires-goal {𝓁}
+endpoint-impl-Endpoint-arrives-repeated-requires known = 
+  let c = known.args.config.now in
+  let e = known.args.self.old in
+  let b = known.not-then-is_on.self in
+  let h = known.args.header.now in
+  let text = known.args.text.now in
+  let out = known.heeds-out.result in
+  let ring = known.args.incoming.old in
+  let incoming = length ring in
+  let outgoing = known.args.outgoing in
+  let passes : Passes e b = elim known.not-then-is_on.branch [
+      | inl way ↦ inl way.self-is
+      | inr way ↦ inr (rw way.self-is (way.is_current.ensures.same, way.is_current.ensures.timer))
+    ] in
+  let len : known.len-2.result ≡ length text = known.len-2.is ∙ known.len.ensures.value in
+  let prepared : Prepares c incoming outgoing b known.borrow-heeds.new h (length text) out =
+    subst (λ n. Prepares c incoming outgoing b known.borrow-heeds.new h n out) len (known.heeds-out.ensures.value incoming outgoing) in
+  let now = passes-case c incoming outgoing e b h passes (some-case c incoming outgoing e h known.requires.sound
+    known.ranges.header-sequence known.ranges.header-acknowledgment) in
+  let x = known.if-keep-ne0.self in
+  let settled : Settles c incoming outgoing b x ring known.if-keep-ne0.incoming h text out known.if-keep-ne0.readable =
+    elim known.if-keep-ne0.branch [
+      | inl way ↦ rw (way.self-is, way.incoming-is, way.readable-is) (settles c incoming outgoing b known.borrow-heeds.new way.borrow-take.new
+          ring way.borrow-take-then-keep-ne0.new h text out way.take-readable.result prepared (omega way.if-keep-ne0.is) refl
+          way.take-readable.ensures.value)
+      | inr way ↦ rw (way.self-is, way.incoming-is, way.readable-is) (settles-none c incoming outgoing b known.borrow-heeds.new
+          ring h text out prepared way.if-keep-ne0.is)
+    ] in
+  let count = known.wrapping_sub-count.result in
+  let may = may-count c incoming outgoing b x ring known.if-keep-ne0.incoming h text out known.if-keep-ne0.readable count
+    known.was_opening.result now settled known.wrapping_sub-count.ensures.low_bits known.wrapping_sub-count.range known.was_opening.is in
+  (may.congestion, may.tcb)
+
+pub endpoint-impl-Endpoint-arrives-answers-requires-clause-timer {𝓁} : endpoint-impl-Endpoint-arrives-answers-requires-clause-timer-goal {𝓁}
+endpoint-impl-Endpoint-arrives-answers-requires-clause-timer known = 
+  let c = known.args.config.now in
+  let e = known.args.self.old in
+  let b = known.not-then-is_on.self in
+  let h = known.args.header.now in
+  let text = known.args.text.now in
+  let out = known.heeds-out.result in
+  let ring = known.args.incoming.old in
+  let incoming = length ring in
+  let outgoing = known.args.outgoing in
+  let passes : Passes e b = elim known.not-then-is_on.branch [
+      | inl way ↦ inl way.self-is
+      | inr way ↦ inr (rw way.self-is (way.is_current.ensures.same, way.is_current.ensures.timer))
+    ] in
+  let len : known.len-2.result ≡ length text = known.len-2.is ∙ known.len.ensures.value in
+  let prepared : Prepares c incoming outgoing b known.borrow-heeds.new h (length text) out =
+    subst (λ n. Prepares c incoming outgoing b known.borrow-heeds.new h n out) len (known.heeds-out.ensures.value incoming outgoing) in
+  let now = passes-case c incoming outgoing e b h passes (some-case c incoming outgoing e h known.requires.sound
+    known.ranges.header-sequence known.ranges.header-acknowledgment) in
+  let x = known.if-keep-ne0.self in
+  let settled : Settles c incoming outgoing b x ring known.if-keep-ne0.incoming h text out known.if-keep-ne0.readable =
+    elim known.if-keep-ne0.branch [
+      | inl way ↦ rw (way.self-is, way.incoming-is, way.readable-is) (settles c incoming outgoing b known.borrow-heeds.new way.borrow-take.new
+          ring way.borrow-take-then-keep-ne0.new h text out way.take-readable.result prepared (omega way.if-keep-ne0.is) refl
+          way.take-readable.ensures.value)
+      | inr way ↦ rw (way.self-is, way.incoming-is, way.readable-is) (settles-none c incoming outgoing b known.borrow-heeds.new
+          ring h text out prepared way.if-keep-ne0.is)
+    ] in
+  let count = known.wrapping_sub-count.result in
+  let z = known.if-count-ne0.self in
+  let counts : Counts c outgoing x z count out.acked = elim known.if-count-ne0.branch [
+      | inl way ↦ rw way.self-is (progressed (omega way.if-count-ne0.is) way.progress.ensures.value)
+      | inr way ↦ rw way.self-is (elim way.after-if-len-eq0.branch [
+          | inl other ↦ rw other.self-is (heard_again way.if-count-ne0.is other.repeated.ensures.value)
+          | inr other ↦ neither way.if-count-ne0.is other.self-is
+        ])
+    ] in
+  let y = known.after-if-is_on-2.self in
+  let remembers : Keeps z y × (y.timer ≡ z.timer) = elim known.after-if-is_on-2.branch [
+      | inl way ↦ rw way.self-is way.remember.ensures.value
+      | inr way ↦ rw way.self-is ((refl, (refl, refl), refl, refl, refl), refl)
+    ] in
+  rw remembers.1 (counts-timer c incoming outgoing b x z ring known.if-keep-ne0.incoming h text out known.if-keep-ne0.readable count now settled
+    known.wrapping_sub-count.ensures.low_bits known.wrapping_sub-count.range counts)
+
+pub endpoint-impl-Endpoint-arrives-returns {𝓁} : endpoint-impl-Endpoint-arrives-returns-goal {𝓁}
+endpoint-impl-Endpoint-arrives-returns known = λ t was seq ack near_seq near_ack.
+  let c = known.args.config.now in
+  let e = known.args.self.old in
+  let b = known.not-then-is_on.self in
+  let h = known.args.header.now in
+  let text = known.args.text.now in
+  let out = known.heeds-out.result in
+  let ring = known.args.incoming.old in
+  let incoming = length ring in
+  let outgoing = known.args.outgoing in
+  let passes : Passes e b = elim known.not-then-is_on.branch [
+      | inl way ↦ inl way.self-is
+      | inr way ↦ inr (rw way.self-is (way.is_current.ensures.same, way.is_current.ensures.timer))
+    ] in
+  let len : known.len-2.result ≡ length text = known.len-2.is ∙ known.len.ensures.value in
+  let prepared : Prepares c incoming outgoing b known.borrow-heeds.new h (length text) out =
+    subst (λ n. Prepares c incoming outgoing b known.borrow-heeds.new h n out) len (known.heeds-out.ensures.value incoming outgoing) in
+  let x = known.if-keep-ne0.self in
+  let settled : Settles c incoming outgoing b x ring known.if-keep-ne0.incoming h text out known.if-keep-ne0.readable =
+    elim known.if-keep-ne0.branch [
+      | inl way ↦ rw (way.self-is, way.incoming-is, way.readable-is) (settles c incoming outgoing b known.borrow-heeds.new way.borrow-take.new
+          ring way.borrow-take-then-keep-ne0.new h text out way.take-readable.result prepared (omega way.if-keep-ne0.is) refl
+          way.take-readable.ensures.value)
+      | inr way ↦ rw (way.self-is, way.incoming-is, way.readable-is) (settles-none c incoming outgoing b known.borrow-heeds.new
+          ring h text out prepared way.if-keep-ne0.is)
+    ] in
+  let count = known.wrapping_sub-count.result in
+  let z = known.if-count-ne0.self in
+  let counts : Counts c outgoing x z count out.acked = elim known.if-count-ne0.branch [
+      | inl way ↦ rw way.self-is (progressed (omega way.if-count-ne0.is) way.progress.ensures.value)
+      | inr way ↦ rw way.self-is (elim way.after-if-len-eq0.branch [
+          | inl other ↦ rw other.self-is (heard_again way.if-count-ne0.is other.repeated.ensures.value)
+          | inr other ↦ neither way.if-count-ne0.is other.self-is
+        ])
+    ] in
+  let y = known.after-if-is_on-2.self in
+  let remembers : Keeps z y × (y.timer ≡ z.timer) = elim known.after-if-is_on-2.branch [
+      | inl way ↦ rw way.self-is way.remember.ensures.value
+      | inr way ↦ rw way.self-is ((refl, (refl, refl), refl, refl, refl), refl)
+    ] in
+  let base = passes-sound c incoming outgoing e b t passes was in
+  let w = known.args.self.new in
+  let is = arrives c incoming outgoing b x z w ring known.if-keep-ne0.incoming h text out known.if-keep-ne0.readable count settled
+      known.wrapping_sub-count.ensures.low_bits known.wrapping_sub-count.range counts
+      (keeps-both z y w remembers.0 known.answers.ensures.value.0) known.answers.ensures.value.1 t base.0 seq ack near_seq near_ack in
+  rw known.end-incoming (is.0, arrived-from c incoming outgoing e b w ring known.if-keep-ne0.incoming h text _ t seq ack is.0 base.1 is.1)
