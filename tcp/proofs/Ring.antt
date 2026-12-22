@@ -1,0 +1,46 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Ring ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.tcp.crate.needs use ring-parts-returns-goal, ring-put-returns-goal
+from Rattle.tcp.specs.Lemmas.Ring use around, patched, reads-around, reads-straight, written-around, written-straight
+from RattleGenerated.Prelude use inl, inr
+from native.List use drop, length, length-drop, take
+from std.List use ◌++◌
+from std.Path use ◌≡◌
+
+pub ring-put-returns {𝓁} : ring-put-returns-goal {𝓁}
+ring-put-returns known =
+  let old = known.args.ring.old in
+  let at = known.args.at in
+  let text = known.args.text.now in
+  let rest = length-drop at old in
+  elim known.if-len-len.branch [
+    | inl way ↦
+        let new : known.args.ring.new ≡ patched old at text = grind_qf in
+        rw new (written-straight old at text known.requires.start grind_qf)
+    | inr way ↦
+        let size : known.len-2.result ≡ length old - at = grind_qf in
+        let new : known.args.ring.new ≡ around old at text = grind_qf in
+        rw new (written-around old at text known.requires.start known.requires.room grind_qf)
+  ]
+
+pub ring-parts-returns {𝓁} : ring-parts-returns-goal {𝓁}
+ring-parts-returns known =
+  let ring = known.args.ring.now in
+  let at = known.args.at in
+  let count = known.args.count in
+  let rest = length-drop at ring in
+  elim known.if-count-len.branch [
+    | inl way ↦
+        let bytes : known.if-count-len.value.0.now ++ known.if-count-len.value.1.now
+            ≡ take count (drop at ring) ++ take 0 (take at ring) = grind_qf in
+        rw bytes (reads-straight ring at count known.requires.start grind_qf)
+    | inr way ↦
+        let bytes : known.if-count-len.value.0.now ++ known.if-count-len.value.1.now
+            ≡ drop at ring ++ take (count - length (drop at ring)) (take at ring) = grind_qf in
+        rw bytes (reads-around ring at count known.requires.start known.requires.size grind_qf)
+  ]

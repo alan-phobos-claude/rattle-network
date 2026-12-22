@@ -1,0 +1,28 @@
+-- SPDX-License-Identifier: MIT
+
+-- A ring of bytes, whose end is followed by its start.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from native.List use get_or, length
+from std.Bool use cond
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub wrap : (size index : ℕ) → ℕ
+wrap size index = cond (leb size index) (index - size) index
+
+-- The byte at an index, which may be up to twice the ring's size.
+abbrev pub byte : List ℕ → ℕ → ℕ
+byte ring index = get_or ring (wrap (length ring) index) 0
+
+-- The text is there from `at` on, and every other byte is as it was.
+pub record Written (old new : List ℕ) (at : ℕ) (text : List ℕ) : Type 0 where
+  pub size : length new ≡ length old
+  pub inside : (i : ℕ) → i < length text → byte new (at + i) ≡ get_or text i 0
+  pub outside : (i : ℕ) → length text ≤ i → i < length old → byte new (at + i) ≡ byte old (at + i)
+
+-- The bytes are the ring's `count` from `at` on.
+pub record Reads (ring : List ℕ) (at count : ℕ) (bytes : List ℕ) : Type 0 where
+  pub size : length bytes ≡ count
+  pub same : (i : ℕ) → i < count → get_or bytes i 0 ≡ byte ring (at + i)

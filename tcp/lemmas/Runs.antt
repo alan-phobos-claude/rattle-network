@@ -1,0 +1,350 @@
+-- SPDX-License-Identifier: MIT
+
+-- The loops over the runs of bytes that came early.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tcp.specs.Receive use Agree, AreUnused, Joins, Notes, Within, free, run
+from Rattle.tcp.types use receive-Run as Run
+from native.List use get_elem?, get_elem?-eq-get_or, get_or-set-ne, get_or-set_same, length, set
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Prefix : (f g : ℕ → ℕ) (at len : ℕ) → Type 0
+Prefix f g at len = (i : ℕ) → i < len → f (at + i) ≡ g (at + i)
+
+abbrev pub Between : (f g : ℕ → ℕ) (from to : ℕ) → Type 0
+Between f g from to = (n : ℕ) → from ≤ n → n < to → f n ≡ g n
+
+pub run-same : (runs : List Run) (k : ℕ) (r : Run) → k < length runs → run (set runs k r) k ≡ r
+run-same runs k r lt = get_or-set_same runs k r free lt
+
+pub run-is : (runs : List Run) (k : ℕ) (r : Run) → k < length runs → get_elem? runs k ≡ some r → run runs k ≡ r
+run-is runs k r lt is = grind_qf only (is, get_elem?-eq-get_or runs free lt)
+
+pub run-other : (runs : List Run) (k j : ℕ) (r : Run) → k ≢ j → run (set runs k r) j ≡ run runs j
+run-other runs k j r ne = get_or-set-ne runs k j r free ne
+
+pub same-or-not : (k j : ℕ) → (k ≡ j) ⊎ (k ≢ j)
+same-or-not k j = elim (cases) [
+    | inl lt ↦ inr λ e. omega (lt, e)
+    | inr (inl gt) ↦ inr λ e. omega (gt, e)
+    | inr (inr e) ↦ inl e
+  ]
+  where
+    cases : (k < j) ⊎ ((j < k) ⊎ (k ≡ j))
+    cases = omega
+
+-- What holds of `r` and of every other run holds of each after `r` is put at `k`.
+pub each-set : (P : Run → Type 0) (runs : List Run) (k : ℕ) (r : Run) → length runs ≡ 4
+    → P r → ((j : ℕ) → j < 4 → k ≢ j → P (run runs j))
+    → (j : ℕ) → j < 4 → P (run (set runs k r) j)
+each-set P runs k r four new others j lt = elim (same-or-not k j) [
+    | inl e ↦ subst (λ j. P (run (set runs k r) j)) e
+        (subst P (sym (run-same runs k r (omega (e, lt, four)))) new)
+    | inr ne ↦ subst P (sym (run-other runs k j r ne)) (others j lt ne)
+  ]
+
+abbrev pub Fits : (room : ℕ) → Run → Type 0
+Fits room r = 0 < r.len → (0 < r.at) × (r.at + r.len ≤ room)
+
+abbrev pub Agrees : (f g : ℕ → ℕ) → Run → Type 0
+Agrees f g r = (i : ℕ) → i < r.len → f (r.at + i) ≡ g (r.at + i)
+
+pub within-set : (room : ℕ) (runs : List Run) (k : ℕ) (r : Run) → length runs ≡ 4
+    → Fits room r → Within room runs → Within room (set runs k r)
+within-set room runs k r four new old = each-set (Fits room) runs k r four new (λ j lt _. old j lt)
+
+pub agree-set : (f g : ℕ → ℕ) (runs : List Run) (k : ℕ) (r : Run) → length runs ≡ 4
+    → Agrees f g r → Agree f g runs → Agree f g (set runs k r)
+agree-set f g runs k r four new old j i lt =
+    each-set (Agrees f g) runs k r four new (λ j lt _ i. old j i lt) j lt i
+
+-- ---- `note`
+
+pub record Noting (old runs : List Run) (at len from to slot k : ℕ) : Type 0 where
+  pub index : k ≤ 4
+  pub place : slot ≤ 4
+  pub covers : (from ≤ at) × (at + len ≤ to)
+  pub within : (room : ℕ) → at + len ≤ room → Within room old → (0 < from) × (to ≤ room) × Within room runs
+  pub agree : (f g : ℕ → ℕ) → Agree f g old → Prefix f g at len → Agree f g runs × Between f g from to
+  pub full : slot ≡ 4 → (j : ℕ) → j < k → 0 < (run runs j).len
+
+pub noting-starts : (old : List Run) (at len : ℕ) → 0 < at → Noting old old at len at (at + len) 4 0
+noting-starts old at len busy = record
+  { index = omega
+  ; place = omega
+  ; covers = (omega, omega)
+  ; within = λ room fits within. (busy, fits, within)
+  ; agree = λ f g agree same. (agree, λ n from to.
+      let i : n - at < len = omega in
+      let e : at + (n - at) ≡ n = omega in
+      sym (ap f e) ∙ same (n - at) i ∙ ap g e)
+  ; full = λ _ j lt. absurd (omega lt)
+  }
+
+-- The slot is free.
+pub noting-free : {old runs : List Run} {at len from to slot : ℕ} (k : ℕ) → k < 4
+    → Noting old runs at len from to slot k → Noting old runs at len from to k (k + 1)
+noting-free k lt n = record
+  { index = omega lt
+  ; place = omega lt
+  ; covers = n.covers
+  ; within = n.within
+  ; agree = n.agree
+  ; full = λ e. absurd (omega (e, lt))
+  }
+
+-- The run touches nothing, and its slot is in use.
+pub noting-apart : {old runs : List Run} {at len from to slot : ℕ} (k : ℕ) → k < 4 → 0 < (run runs k).len
+    → Noting old runs at len from to slot k → Noting old runs at len from to slot (k + 1)
+noting-apart {runs = runs} k lt busy n = record
+  { index = omega lt
+  ; place = n.place
+  ; covers = n.covers
+  ; within = n.within
+  ; agree = n.agree
+  ; full = λ e j below. elim (last j below) [
+      | inl before ↦ n.full e j before
+      | inr is ↦ rw is busy
+    ]
+  }
+  where
+    last : (j : ℕ) → j < k + 1 → (j < k) ⊎ (j ≡ k)
+    last j below = omega
+
+-- The run touches the range, and joins it.
+pub noting-joined : {old runs : List Run} {at len from to slot : ℕ} (k from' to' : ℕ) → k < 4 → length runs ≡ 4
+    → from' ≤ from → from' ≤ (run runs k).at → (from' ≡ from) ⊎ (from' ≡ (run runs k).at)
+    → to ≤ to' → (run runs k).at + (run runs k).len ≤ to' → (to' ≡ to) ⊎ (to' ≡ (run runs k).at + (run runs k).len)
+    → 0 < (run runs k).len → (run runs k).at ≤ to → from ≤ (run runs k).at + (run runs k).len
+    → Noting old runs at len from to slot k → Noting old (set runs k free) at len from' to' k (k + 1)
+noting-joined {old} {runs} {at} {len} {from} {to} k from' to' lt four low low-run is-low high high-run is-high busy reaches reached n = record
+  { index = omega lt
+  ; place = omega lt
+  ; covers = (omega (low, n.covers), omega (high, n.covers))
+  ; within = λ room fits within.
+      let before = n.within room fits within in
+      let this = before.2 k lt busy in
+      ( omega (is-low, before.0, this.0)
+      , omega (is-high, before.1, this.1)
+      , within-set room runs k free four (λ none. absurd (omega none)) before.2 )
+  ; agree = λ f g agree same.
+      let before = n.agree f g agree same in
+      ( agree-set f g runs k free four (λ i none. absurd (omega none)) before.0
+      , λ m from-m to-m. elim (part m from-m to-m) [
+          | inl in-range ↦ before.1 m in-range.0 in-range.1
+          | inr in-run ↦
+              let i : m - r.at < r.len = omega in-run in
+              let e : r.at + (m - r.at) ≡ m = omega in-run in
+              sym (ap f e) ∙ before.0 k (m - r.at) lt i ∙ ap g e
+        ] )
+  ; full = λ e. absurd (omega (e, lt))
+  }
+  where
+    r : Run
+    r = run runs k
+    part : (m : ℕ) → from' ≤ m → m < to' → ((from ≤ m) × (m < to)) ⊎ ((r.at ≤ m) × (m < r.at + r.len))
+    part m from-m to-m = omega
+
+pub noted-full : {old runs : List Run} {at len from to slot k : ℕ} → 4 ≤ k → slot ≡ 4
+    → Noting old runs at len from to slot k → Notes old runs at len false
+noted-full done full n = record
+  { within = λ room fits within. (n.within room fits within).2
+  ; agree = λ f g agree same. (n.agree f g agree same).0
+  ; noted = λ j lt. n.full full j (omega (lt, done))
+  }
+
+pub noted : {old runs : List Run} {at len from to slot k : ℕ} → length runs ≡ 4 → slot < 4
+    → Noting old runs at len from to slot k
+    → Notes old (set runs slot (record { at = from; len = to - from })) at len true
+noted {runs = runs} {at} {len} {from} {to} {slot} four lt n = record
+  { within = λ room fits within.
+      let before = n.within room fits within in
+      within-set room runs slot r four (λ busy. (before.0, omega (before.1, busy))) before.2
+  ; agree = λ f g agree same.
+      let before = n.agree f g agree same in
+      agree-set f g runs slot r four (λ i below. before.1 (from + i) omega (omega below)) before.0
+  ; noted =
+      let here : run (set runs slot r) slot ≡ r = run-same runs slot r (omega (lt, four)) in
+      (slot, lt, rw here n.covers.0, rw here (omega n.covers))
+  }
+  where
+    r : Run
+    r = record { at = from; len = to - from }
+
+-- ---- `join`, which first collects what is in reach
+
+-- How many runs are in use.
+abbrev pub used : List Run → ℕ
+used [] = 0
+used (record { at = _; len = zero } ∷ runs) = used runs
+used (record { at = _; len = suc _ } ∷ runs) = suc (used runs)
+
+pub used-freed : (runs : List Run) (k : ℕ) → 0 < (run runs k).len → used (set runs k free) < used runs
+used-freed [] k busy = absurd (omega busy)
+used-freed (record { at = _; len = zero } ∷ runs) zero busy = absurd (omega busy)
+used-freed (record { at = _; len = suc _ } ∷ runs) zero busy = omega
+used-freed (record { at = _; len = zero } ∷ runs) (suc k) busy = used-freed runs k busy
+used-freed (record { at = _; len = suc _ } ∷ runs) (suc k) busy = omega (used-freed runs k busy)
+
+pub record Reaching (old runs : List Run) (len end k : ℕ) : Type 0 where
+  pub index : k ≤ 4
+  pub grows : len ≤ end
+  pub within : (room : ℕ) → len ≤ room → Within room old → (end ≤ room) × Within room runs
+  pub reached : (f g : ℕ → ℕ) → Agree f g old → ((i : ℕ) → i < len → f i ≡ g i) → (i : ℕ) → i < end → f i ≡ g i
+  pub agree : (f g : ℕ → ℕ) → Agree f g old → Agree f g runs
+  pub beyond : (j : ℕ) → j < k → 0 < (run runs j).len → end < (run runs j).at
+
+pub reaching-starts : (old : List Run) (len : ℕ) → Reaching old old len len 0
+reaching-starts old len = record
+  { index = omega
+  ; grows = omega
+  ; within = λ room fits within. (fits, within)
+  ; reached = λ f g agree same. same
+  ; agree = λ f g agree. agree
+  ; beyond = λ j lt. absurd (omega lt)
+  }
+
+pub reaching-next : {old runs : List Run} {len end : ℕ} (k : ℕ) → k < 4
+    → (0 < (run runs k).len → end < (run runs k).at)
+    → Reaching old runs len end k → Reaching old runs len end (k + 1)
+reaching-next {runs = runs} {end = end} k lt apart r = record
+  { index = omega lt
+  ; grows = r.grows
+  ; within = r.within
+  ; reached = r.reached
+  ; agree = r.agree
+  ; beyond = λ j below. elim (last j below) [
+      | inl before ↦ r.beyond j before
+      | inr is ↦ rw is apart
+    ]
+  }
+  where
+    last : (j : ℕ) → j < k + 1 → (j < k) ⊎ (j ≡ k)
+    last j below = omega
+
+pub reaching-joined : {old runs : List Run} {len end : ℕ} (k end' : ℕ) → k < 4 → length runs ≡ 4
+    → 0 < (run runs k).len → (run runs k).at ≤ end
+    → end ≤ end' → (run runs k).at + (run runs k).len ≤ end'
+    → (end' ≡ end) ⊎ (end' ≡ (run runs k).at + (run runs k).len)
+    → Reaching old runs len end k → Reaching old (set runs k free) len end' 0
+reaching-joined {old} {runs} {len} {end} k end' lt four busy near more more-run is r = record
+  { index = omega
+  ; grows = omega (r.grows, more)
+  ; within = λ room fits within.
+      let before = r.within room fits within in
+      ( omega (is, before.0, (before.1 k lt busy).1)
+      , within-set room runs k free four (λ none. absurd (omega none)) before.1 )
+  ; reached = λ f g agree same i below. elim (part i below) [
+      | inl before ↦ r.reached f g agree same i before
+      | inr in-run ↦
+          let few : i - this.at < this.len = omega in-run in
+          let e : this.at + (i - this.at) ≡ i = omega in-run in
+          sym (ap f e) ∙ r.agree f g agree k (i - this.at) lt few ∙ ap g e
+    ]
+  ; agree = λ f g agree. agree-set f g runs k free four (λ i none. absurd (omega none)) (r.agree f g agree)
+  ; beyond = λ j none. absurd (omega none)
+  }
+  where
+    this : Run
+    this = run runs k
+    part : (i : ℕ) → i < end' → (i < end) ⊎ ((this.at ≤ i) × (i < this.at + this.len))
+    part i below = omega
+
+-- The rest then count from the new end.
+pub record Moving (before runs : List Run) (end j : ℕ) (has_runs : Bool) : Type 0 where
+  pub index : j ≤ 4
+  pub len : (k : ℕ) → k < 4 → (run runs k).len ≡ (run before k).len
+  pub moved : (k : ℕ) → k < 4 → k < j → 0 < (run before k).len → (run runs k).at ≡ (run before k).at - end
+  pub still : (k : ℕ) → k < 4 → j ≤ k → run runs k ≡ run before k
+  pub unused : has_runs ≡ false → (k : ℕ) → k < j → (run before k).len ≡ 0
+
+pub moving-starts : (before : List Run) (end : ℕ) → Moving before before end 0 false
+moving-starts before end = record
+  { index = omega
+  ; len = λ k _. refl
+  ; moved = λ k _ lt. absurd (omega lt)
+  ; still = λ k _ _. refl
+  ; unused = λ _ k lt. absurd (omega lt)
+  }
+
+last-or : (k j : ℕ) → k < j + 1 → (k < j) ⊎ (k ≡ j)
+last-or k j below = omega
+
+pub moving-free : {before runs : List Run} {end j : ℕ} {has_runs : Bool} → j < 4 → (run runs j).len ≡ 0
+    → Moving before runs end j has_runs → Moving before runs end (j + 1) has_runs
+moving-free {before} {runs} {end} {j} lt none m = record
+  { index = omega lt
+  ; len = m.len
+  ; moved = λ k in-four below. elim (last-or k j below) [
+      | inl earlier ↦ m.moved k in-four earlier
+      | inr is ↦ λ busy. absurd (let none : (run before k).len ≡ 0 = rw is empty in omega (busy, none))
+    ]
+  ; still = λ k in-four from. m.still k in-four (omega from)
+  ; unused = λ e k below. elim (last-or k j below) [
+      | inl earlier ↦ m.unused e k earlier
+      | inr is ↦ rw is empty
+    ]
+  }
+  where
+    empty : (run before j).len ≡ 0
+    empty = sym (m.len j lt) ∙ none
+
+pub moving-moved : {before runs : List Run} {end j : ℕ} {has_runs : Bool} → j < 4 → length runs ≡ 4
+    → Moving before runs end j has_runs
+    → Moving before (set runs j (record { at = (run runs j).at - end; len = (run runs j).len })) end (j + 1) true
+moving-moved {before} {runs} {end} {j} lt four m = record
+  { index = omega lt
+  ; len = λ k in-four. elim (same-or-not j k) [
+      | inl e ↦ subst (λ k. (run (set runs j r) k).len ≡ (run before k).len) e
+          (ap (λ r. r.len) here ∙ m.len j lt)
+      | inr ne ↦ ap (λ r. r.len) (run-other runs j k r ne) ∙ m.len k in-four
+    ]
+  ; moved = λ k in-four below. elim (same-or-not j k) [
+      | inl e ↦ subst (λ k. 0 < (run before k).len → (run (set runs j r) k).at ≡ (run before k).at - end) e
+          (λ _. ap (λ r. r.at) here ∙ ap (λ r. r.at - end) (m.still j lt omega))
+      | inr ne ↦ λ busy. ap (λ r. r.at) (run-other runs j k r ne)
+          ∙ m.moved k in-four (elim (last-or k j below) [ inl earlier ↦ earlier | inr is ↦ absurd (ne (sym is)) ]) busy
+    ]
+  ; still = λ k in-four from. run-other runs j k r (λ e. omega (e, from)) ∙ m.still k in-four (omega from)
+  ; unused = λ e. absurd (grind_qf only (e))
+  }
+  where
+    r : Run
+    r = record { at = (run runs j).at - end; len = (run runs j).len }
+    here : run (set runs j r) j ≡ r
+    here = run-same runs j r (omega (lt, four))
+
+pub joined : {old before runs : List Run} {len end k j : ℕ} {has_runs : Bool} → 4 ≤ k → 4 ≤ j
+    → Reaching old before len end k → Moving before runs end j has_runs → Joins old runs len end has_runs
+joined {old} {before} {runs} {len} {end} {k} {j} done done' r m = record
+  { grows = r.grows
+  ; within = λ room fits within.
+      let there = r.within room fits within in
+      ( there.0
+      , λ n lt busy.
+          let busy' : 0 < (run before n).len = omega (busy, m.len n lt) in
+          let far = r.beyond n (omega (lt, done)) busy' in
+          let ends = (there.1 n lt busy').1 in
+          (omega (m.moved n lt (omega (lt, done')) busy', far), omega (m.moved n lt (omega (lt, done')) busy', m.len n lt, far, ends)) )
+  ; reached = r.reached
+  ; agree = λ f g agree n i lt below.
+      let busy : 0 < (run before n).len = omega (below, m.len n lt) in
+      let far = r.beyond n (omega (lt, done)) busy in
+      let e : end + ((run runs n).at + i) ≡ (run before n).at + i = omega (m.moved n lt (omega (lt, done')) busy, far) in
+      ap f e ∙ r.agree f g agree n i lt (omega (below, m.len n lt)) ∙ sym (ap g e)
+  ; unused = λ e n lt. m.len n lt ∙ m.unused e n (omega (lt, done'))
+  }
+
+-- Without runs there is nothing to join.
+pub joins-none : (runs : List Run) (len : ℕ) → AreUnused runs → Joins runs runs len len false
+joins-none runs len none = record
+  { grows = omega
+  ; within = λ room fits within. (fits, λ n lt busy. absurd (omega (busy, none n lt)))
+  ; reached = λ f g agree same. same
+  ; agree = λ f g agree n i lt below. absurd (omega (below, none n lt))
+  ; unused = λ _. none
+  }

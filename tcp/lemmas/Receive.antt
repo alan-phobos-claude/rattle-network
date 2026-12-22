@@ -1,0 +1,321 @@
+-- SPDX-License-Identifier: MIT
+
+-- The receive buffer's steps keep the peer's stream in it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tcp.specs.Lemmas.Ring use byte-moved, inside-at, outside-at, wrapped
+from Rattle.tcp.specs.Receive use
+    Agree, AreUnused, Carries, Consumes, Delivers, Holds, Joins, Notes, Sound, Starts, Stores, Within, free, run
+from Rattle.tcp.specs.Ring use Reads, Written, byte, wrap
+from Rattle.tcp.specs.Seq use Takes, min
+from Rattle.tcp.types use receive-Receive as Receive, receive-Run as Run, seq-Part as Part
+from native.List use
+    drop, drop_left, get_or, get_or-append, get_or-drop, get_or-take, length, length-append, length-drop, length-take_of_le, replicate, take
+from std.Bool use Bool, false, true
+from std.List use List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+none-used : (k : ℕ) → k < 4 → run (replicate 4 free) k ≡ free
+unfolding replicate
+none-used k lt = elim (cases) [
+    | inl e ↦ rw e refl
+    | inr (inl e) ↦ rw e refl
+    | inr (inr (inl e)) ↦ rw e refl
+    | inr (inr (inr e)) ↦ rw e refl
+  ]
+  where
+    cases : (k ≡ 0) ⊎ ((k ≡ 1) ⊎ ((k ≡ 2) ⊎ (k ≡ 3)))
+    cases = omega
+
+pub unused-none : AreUnused (replicate 4 free)
+unused-none k lt = ap (λ r. r.len) (none-used k lt)
+
+pub starts : (first : ℕ)
+    → Starts first (record { next = first; start = 0; len = 0; has_runs = false; runs = replicate 4 free })
+starts first = record
+  { next = refl
+  ; empty = refl
+  ; sound = λ size some small. record
+      { small = small
+      ; start = some
+      ; fits = omega
+      ; within = λ k lt busy. absurd (omega (busy, unused-none k lt))
+      ; unused = λ _. unused-none
+      }
+  ; holds = λ stream ring small. record
+      { next = omega small
+      ; ready = λ n lt. absurd (omega lt)
+      ; early = λ k i lt below. absurd (omega (below, unused-none k lt))
+      }
+  }
+
+-- ---- What `seq::part` gives
+
+-- Some position near the expected one has the number `seq`.
+near : (next seq : ℕ) → next < 4294967296 → seq < 4294967296
+    → (at : ℕ) × (at % 4294967296 ≡ seq) × (at < next + 4294967296 + 2147483648)
+      × (next + 4294967296 ≤ at + 2147483648)
+near next seq one other = elim (cases) [
+    | inl low ↦ (seq, omega other, omega low, omega low)
+    | inr (inl mid) ↦ (seq + 4294967296, omega other, omega mid, omega mid)
+    | inr (inr high) ↦ (seq + 8589934592, omega other, omega high, omega high)
+  ]
+  where
+    cases : (next + 4294967296 ≤ seq + 2147483648)
+        ⊎ (((seq < next + 2147483648) × (next ≤ seq + 2147483648)) ⊎ (seq + 4294967296 < next + 2147483648))
+    cases = omega (one, other)
+
+pub part-fits : (next window seq len : ℕ) (part : Part)
+    → next < 4294967296 → seq < 4294967296 → Takes next window seq len part → 0 < part.keep
+    → (part.skip + part.keep ≤ len) × (part.at + part.keep ≤ window)
+part-fits next window seq len part one other takes busy =
+    let there = near next seq one other in
+    let is = takes (next + 4294967296) there.0 (omega one) there.1 there.2 there.3 in
+    grind_qf only (is.0, is.1, is.2, busy)
+
+-- ---- `store`
+
+abbrev pub kept : Part → List ℕ → List ℕ
+kept part text = take part.keep (drop part.skip text)
+
+pub length-kept : (part : Part) (text : List ℕ) → part.skip + part.keep ≤ length text → length (kept part text) ≡ part.keep
+length-kept part text fits = length-take_of_le part.keep (drop part.skip text) (omega (length-drop part.skip text, fits))
+
+-- What is kept is the stream's, from `part.at` beyond the expected position.
+kept-stream : (stream : ℕ → ℕ) (expected at next window seq : ℕ) (text : List ℕ) (part : Part)
+    → expected % 4294967296 ≡ next → Takes next window seq (length text) part → Carries stream expected at seq text
+    → part.skip + part.keep ≤ length text
+    → (i : ℕ) → i < part.keep → get_or (kept part text) i 0 ≡ stream (expected + (part.at + i))
+kept-stream stream expected at next window seq text part is-next takes carries fits i lt =
+    let is = takes expected at is-next carries.0 carries.1 carries.2 in
+    get_or-take part.keep (drop part.skip text) i 0 lt
+    ∙ get_or-drop part.skip text i 0
+    ∙ carries.3 (part.skip + i) (omega (fits, lt))
+    ∙ ap stream (let e : at + (part.skip + i) ≡ expected + (part.at + i) = omega (is.0, is.1) in e)
+
+takes-all : (next window seq len : ℕ) (part : Part) → Takes next window seq len part → (more : ℕ)
+    → ((part.at ≡ 0) → part.keep ≤ more)
+    → (expected at : ℕ) → expected % 4294967296 ≡ next → at % 4294967296 ≡ seq
+    → at ≤ expected → expected ≤ at + 2147483648
+    → min (len - (expected - at)) window ≤ more
+takes-all next window seq len part takes more enough expected at one other before close =
+    let is = takes expected at one other (omega before) close in
+    let none : at - expected ≡ 0 = omega before in
+    let keep : part.keep ≡ min (len - (expected - at)) window =
+      is.2 ∙ ap (λ n. min (len - (expected - at)) n) (omega none) in
+    omega (sym keep, enough (is.1 ∙ none))
+
+pub stores-nothing : (r : Receive) (ring text : List ℕ) (seq : ℕ) (part : Part)
+    → Sound (length ring) r → Takes r.next (length ring - r.len) seq (length text) part → part.keep ≡ 0
+    → Stores r r ring ring seq text 0
+stores-nothing r ring text seq part sound takes nothing = record
+  { size = refl
+  ; sound = sound
+  ; len = omega
+  ; holds = λ stream read at holds carries. holds
+  ; progress = takes-all r.next (length ring - r.len) seq (length text) part takes 0 (λ _. omega nothing)
+  }
+
+-- After the write, everything that was here still is.
+mod _ (r : Receive) (ring ring' text : List ℕ) (seq : ℕ) (part : Part) (sound : Sound (length ring) r)
+    (takes : Takes r.next (length ring - r.len) seq (length text) part) (busy : 0 < part.keep)
+    (fits : (part.skip + part.keep ≤ length text) × (part.at + part.keep ≤ length ring - r.len))
+    (put : Written ring ring' (wrap (length ring) (r.start + r.len + part.at)) (kept part text)) where
+
+  written : Written ring ring' (wrap (length ring) (r.start + (r.len + part.at))) (kept part text)
+  written =
+      let e : r.start + r.len + part.at ≡ r.start + (r.len + part.at) = omega in
+      subst (λ j. Written ring ring' (wrap (length ring) j) (kept part text)) e put
+
+  size : length (kept part text) ≡ part.keep
+  size = length-kept part text fits.0
+
+  room : r.len + part.at + length (kept part text) ≤ length ring
+  room = omega (size, fits.1, sound.fits)
+
+  place : r.len + part.at < length ring
+  place = omega (busy, fits.1, sound.fits)
+
+  ready-kept : (stream : ℕ → ℕ) (read : ℕ) → Holds stream read r ring
+      → (n : ℕ) → n < r.len → byte ring' (r.start + n) ≡ stream (read + n)
+  ready-kept stream read holds n lt =
+      outside-at r.start (r.len + part.at) n written sound.start room place (omega (lt, sound.fits)) (inl (omega lt))
+      ∙ holds.ready n lt
+
+  arrived : (stream : ℕ → ℕ) (read at : ℕ) → Holds stream read r ring → Carries stream (read + r.len) at seq text
+      → (i : ℕ) → i < part.keep
+      → byte ring' (r.start + r.len + (part.at + i)) ≡ stream (read + r.len + (part.at + i))
+  arrived stream read at holds carries i lt =
+      ap (byte ring') (let e : r.start + r.len + (part.at + i) ≡ r.start + (r.len + part.at) + i = omega in e)
+      ∙ inside-at r.start (r.len + part.at) i written sound.start room (omega (size, lt))
+      ∙ kept-stream stream (read + r.len) at r.next (length ring - r.len) seq text part (sym holds.next) takes carries
+          fits.0 i lt
+
+  early-kept : (stream : ℕ → ℕ) (read at : ℕ) → Holds stream read r ring → Carries stream (read + r.len) at seq text
+      → Agree (λ n. byte ring' (r.start + r.len + n)) (λ n. stream (read + r.len + n)) r.runs
+  early-kept stream read at holds carries k i lt below =
+      let m : ℕ = (run r.runs k).at + i in
+      let within = sound.within k lt (omega below) in
+      let here : m < length ring - r.len = omega (within.1, below) in
+      let apart : (r.len + m < r.len + part.at) ⊎ (r.len + part.at + length (kept part text) ≤ r.len + m)
+          → byte ring' (r.start + r.len + m) ≡ stream (read + r.len + m) =
+        λ out.
+          ap (byte ring') (let e : r.start + r.len + m ≡ r.start + (r.len + m) = omega in e)
+          ∙ outside-at r.start (r.len + part.at) (r.len + m) written sound.start room place (omega here) out
+          ∙ ap (byte ring) (let e : r.start + (r.len + m) ≡ r.start + r.len + m = omega in e)
+          ∙ holds.early k i lt below in
+      let cases : (m < part.at) ⊎ ((part.at + part.keep ≤ m) ⊎ ((part.at ≤ m) × (m < part.at + part.keep))) = omega in
+      elim cases [
+        | inl before ↦ apart (inl (omega before))
+        | inr (inl after) ↦ apart (inr (omega (after, size)))
+        | inr (inr inside) ↦
+            let e : m ≡ part.at + (m - part.at) = omega inside in
+            ap (λ m. byte ring' (r.start + r.len + m)) e
+            ∙ arrived stream read at holds carries (m - part.at) (omega inside)
+            ∙ sym (ap (λ m. stream (read + r.len + m)) e)
+      ]
+
+  -- Bytes that leave a gap.
+  pub stores-early : (runs : List Run) (result : Bool) → 0 < part.at → Notes r.runs runs part.at part.keep result
+      → Stores r (record { next = r.next; start = r.start; len = r.len; has_runs = true; runs = runs }) ring ring' seq text 0
+  stores-early runs result gap notes = record
+    { size = written.size
+    ; sound = record
+        { small = sound.small
+        ; start = sound.start
+        ; fits = sound.fits
+        ; within = notes.within (length ring - r.len) fits.1 sound.within
+        ; unused = λ e. absurd (grind_qf only (e))
+        }
+    ; len = omega
+    ; holds = λ stream read at holds carries. record
+        { next = holds.next
+        ; ready = ready-kept stream read holds
+        ; early = notes.agree (λ n. byte ring' (r.start + r.len + n)) (λ n. stream (read + r.len + n))
+            (early-kept stream read at holds carries) (arrived stream read at holds carries)
+        }
+    ; progress = takes-all r.next (length ring - r.len) seq (length text) part takes 0 (λ e. absurd (omega (e, gap)))
+    }
+
+  -- Bytes in order, and the runs that they reach.
+  pub stores-next : (runs : List Run) (more : ℕ) (has_runs : Bool) → part.at ≡ 0
+      → Joins r.runs runs part.keep more has_runs
+      → Stores r (record
+          { next = (r.next + more) % 4294967296
+          ; start = r.start
+          ; len = r.len + more
+          ; has_runs = has_runs
+          ; runs = runs
+          }) ring ring' seq text more
+  stores-next runs more has_runs none joins = record
+    { size = written.size
+    ; sound = record
+        { small = sound.small
+        ; start = sound.start
+        ; fits = omega (within.0, sound.fits)
+        ; within =
+            let e : length ring - r.len - more ≡ length ring - (r.len + more) = omega in
+            subst (λ room. Within room runs) e within.1
+        ; unused = joins.unused
+        }
+    ; len = refl
+    ; holds = λ stream read at holds carries.
+        let f : ℕ → ℕ = λ n. byte ring' (r.start + r.len + n) in
+        let g : ℕ → ℕ = λ n. stream (read + r.len + n) in
+        let before : Agree f g r.runs = early-kept stream read at holds carries in
+        let prefix : (i : ℕ) → i < part.keep → f i ≡ g i = λ i lt.
+          let e : i ≡ part.at + i = omega none in
+          ap f e ∙ arrived stream read at holds carries i lt ∙ sym (ap g e) in
+        record
+          { next = omega holds.next
+          ; ready = λ n lt.
+              let cases : (n < r.len) ⊎ ((r.len ≤ n) × (n - r.len < more)) = omega in
+              elim cases [
+                | inl old ↦ ready-kept stream read holds n old
+                | inr new ↦
+                    ap (byte ring') (let e : r.start + n ≡ r.start + r.len + (n - r.len) = omega new in e)
+                    ∙ joins.reached f g before prefix (n - r.len) new.1
+                    ∙ ap stream (let e : read + r.len + (n - r.len) ≡ read + n = omega new in e)
+              ]
+          ; early = λ k i lt below.
+              let m : ℕ = (run runs k).at + i in
+              ap (byte ring') (let e : r.start + (r.len + more) + m ≡ r.start + r.len + (more + m) = omega in e)
+              ∙ joins.agree f g before k i lt below
+              ∙ ap stream (let e : read + r.len + (more + m) ≡ read + (r.len + more) + m = omega in e)
+          }
+    ; progress = takes-all r.next (length ring - r.len) seq (length text) part takes more (λ _. joins.grows)
+    }
+    where
+      within : (more ≤ length ring - r.len) × Within (length ring - r.len - more) runs
+      within = joins.within (length ring - r.len) (omega fits.1) sound.within
+
+-- ---- Reading
+
+pub consumes : (size : ℕ) (r : Receive) (count : ℕ) → Sound size r → count ≤ r.len
+    → Consumes size r (record
+        { next = r.next
+        ; start = wrap size (r.start + count)
+        ; len = r.len - count
+        ; has_runs = r.has_runs
+        ; runs = r.runs
+        }) count
+consumes size r count sound some = record
+  { sound = record
+      { small = sound.small
+      ; start = wrapped size (r.start + count) (omega (sound.start, sound.fits, some))
+      ; fits = omega sound.fits
+      ; within = λ k lt busy.
+          let there = sound.within k lt busy in
+          (there.0, omega there.1)
+      ; unused = sound.unused
+      }
+  ; len = refl
+  ; next = refl
+  ; holds = λ stream read ring size-is holds.
+      let moved : (n : ℕ) → count + n < size → byte ring (wrap size (r.start + count) + n) ≡ byte ring (r.start + count + n) =
+        λ n lt.
+          ap (λ size. byte ring (wrap size (r.start + count) + n)) (sym size-is)
+          ∙ byte-moved ring (r.start + count) n (omega (size-is, sound.start, sound.fits, lt, some)) in
+      record
+        { next = holds.next ∙ ap (λ n. n % 4294967296) (let e : read + r.len ≡ read + count + (r.len - count) = omega some in e)
+        ; ready = λ n lt.
+            moved n (omega (lt, sound.fits))
+            ∙ ap (byte ring) (let e : r.start + count + n ≡ r.start + (count + n) = omega in e)
+            ∙ holds.ready (count + n) (omega lt)
+            ∙ ap stream (let e : read + (count + n) ≡ read + count + n = omega in e)
+        ; early = λ k i lt below.
+            let m : ℕ = (run r.runs k).at + i in
+            let within = sound.within k lt (omega below) in
+            let here : count + (r.len - count + m) < size = omega (within.1, below, sound.fits, busy-size, some) in
+            ap (byte ring) (let e : wrap size (r.start + count) + (r.len - count) + m
+                ≡ wrap size (r.start + count) + (r.len - count + m) = omega in e)
+            ∙ moved (r.len - count + m) here
+            ∙ ap (byte ring) (let e : r.start + count + (r.len - count + m) ≡ r.start + r.len + m = omega some in e)
+            ∙ holds.early k i lt below
+            ∙ ap stream (let e : read + r.len + m ≡ read + count + (r.len - count) + m = omega some in e)
+        }
+  }
+  where
+    busy-size : 0 < size
+    busy-size = omega sound.start
+
+pub delivers : (old new : Receive) (ring out bytes out' : List ℕ) (count : ℕ)
+    → Sound (length ring) old → count ≡ min (length out) old.len
+    → Reads ring old.start count bytes → out' ≡ bytes ++ drop count out
+    → Consumes (length ring) old new count
+    → Delivers old new ring out out' count
+delivers old new ring out bytes out' count sound all reads is consumed = record
+  { all = all
+  ; size = ap length is ∙ length-append bytes (drop count out) ∙ omega (reads.size, length-drop count out, bounds.0)
+  ; rest = ap (drop count) is ∙ ap (λ n. drop n (bytes ++ drop count out)) (sym reads.size) ∙ drop_left bytes (drop count out)
+  ; consumed = consumed
+  ; bytes = λ stream read holds i lt.
+      ap (λ l. get_or l i 0) is
+      ∙ get_or-append bytes (drop count out) 0 i (omega (reads.size, lt))
+      ∙ reads.same i lt
+      ∙ holds.ready i (omega (lt, bounds.1))
+  }
+  where
+    bounds : (count ≤ length out) × (count ≤ old.len)
+    bounds = grind only (all)

@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT
+
+//! The receive buffer, which puts segments back in order.
+//!
+//! Its bytes are in a ring that the caller keeps and passes to each call. So nothing here allocates.
+
+use crate::ring;
+use crate::seq;
+
+ghost { use Rattle.tcp.specs.Receive as spec };
+
+/// Bytes that arrived before some that come first.
+#[derive(Clone, Copy)]
+pub struct Run {
+    /// How far beyond the next expected byte they start.
+    pub at: u32,
+    /// How many there are, or 0 if this slot is free.
+    pub len: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Receive {
+    /// RCV.NXT.
+    pub next: u32,
+    /// Where in the ring the first unread byte is.
+    pub start: u32,
+    /// How many bytes the application can read.
+    pub len: u32,
+    /// Whether any run may be in use.
+    pub has_runs: bool,
+    pub runs: [Run; 4],
+}
+
+impl Receive {
+    /// An empty buffer that expects the sequence number `next`.
+    pub fn new(next: u32) -> Self
+        ensures { spec.Starts next result }
+    {
+        Receive { next, start: 0, len: 0, has_runs: false, runs: [Run { at: 0, len: 0 }; 4] }
+    }
+
+    /// RCV.WND in bytes. A caller that scales it down may advertise a little less.
+    #[inline(always)]
+    pub fn window(&self, ring: &[u8]) -> u32
+        requires { spec.Sound (length ring.now) self.now }
+        ensures { result ≡ length ring.now - self.now.len }
+    {
+        ring.len() as u32 - self.len
+    }
+
+    /// Takes a segment's text, and gives how many more bytes the application can read.
+    #[inline(always)]
+    pub fn store(&mut self, ring: &mut [u8], seq: u32, text: &[u8]) -> u32
+        requires sound { spec.Sound (length ring.old) self.old }
+        requires short { length text.now ≤ 65535 }
+        ensures { spec.Stores self.old self.new ring.old ring.new seq text.now result }
+    {
+        let part = seq::part(self.next, ring.len() as u32 - self.len, seq, text.len() as u32);
+        if part.keep == 0 {
+            return 0;
+        }
+        prove! {
+            (part.skip + part.keep ≤ length text.now) × (part.at + part.keep ≤ length ring.old - self.old.len)
+        };
+        let text = text.split_at(part.skip as usize).1.split_at(part.keep as usize).0;
+        let at = ring::wrap(ring.len(), (self.start + self.len + part.at) as usize);
+        ring::put(ring, at, text);
+        if part.at != 0 {
+            self.has_runs = true;
+            let _ = note(&mut self.runs, part.at, part.keep);
+            return 0;
+        }
+        let mut more = part.keep;
+        if self.has_runs {
+            let (end, has_runs) = join(&mut self.runs, part.keep);
+            more = end;
+            self.has_runs = has_runs;
+        }
+        self.next = self.next.wrapping_add(more);
+        self.len += more;
+        more
+    }
+
+    /// What the application can read, in up to two parts. It calls `consume` when it is done with them.
+    #[inline(always)]
+    pub fn readable<'a>(&self, ring: &'a [u8]) -> (&'a [u8], &'a [u8])
+        requires { spec.Sound (length ring.now) self.now }
+        ensures { spec.Reads ring.now self.now.start self.now.len (result.0.now ++ result.1.now) }
+    {
+        ring::parts(ring, self.start as usize, self.len as usize)
+    }
+
+    /// Frees the first `count` bytes that the application can read.
+    #[inline(always)]
+    pub fn consume(&mut self, size: usize, count: u32)
+        requires sound { spec.Sound size self.old }
+        requires some { count ≤ self.old.len }
+        ensures { spec.Consumes size self.old self.new count }
+    {
+        self.start = ring::wrap(size, (self.start + count) as usize) as u32;
+        self.len -= count;
+    }
+
+    /// Moves as many bytes as there are to `out`, or as fit, and gives their number.
+    #[inline(always)]
+    pub fn read(&mut self, ring: &[u8], out: &mut [u8]) -> usize
+        requires { spec.Sound (length ring.now) self.old }
+        ensures { spec.Delivers self.old self.new ring.now out.old out.new result }
+    {
+        let count = if out.len() < self.len as usize { out.len() } else { self.len as usize };
+        ring::get(ring, self.start as usize, out.split_at_mut(count).0);
+        self.consume(ring.len(), count as u32);
+        count
+    }
+}
+
+/// Notes `len` bytes at `at`, together with the runs that they touch. Gives `false` if every slot is in use.
+fn note(runs: &mut [Run; 4], at: u32, len: u32) -> bool
+    requires some { (0 < at) × (0 < len) }
+    requires room { (at + len ≤ 1073741824) × (spec.Within 1073741824 runs.old) }
+    ensures { spec.Notes runs.old runs.new at len result }
+{
+    let (mut from, mut to) = (at, at + len);
+    let mut slot = 4;
+    let mut k = 0;
+    'runs: while k < 4 {
+        let run = runs[k];
+        if run.len == 0 {
+            slot = k;
+        } else if run.at <= to && from <= run.at + run.len {
+            if run.at < from {
+                from = run.at;
+            }
+            if to < run.at + run.len {
+                to = run.at + run.len;
+            }
+            runs[k] = Run { at: 0, len: 0 };
+            slot = k;
+        }
+        k += 1;
+    }
+    if slot == 4 {
+        return false;
+    }
+    runs[slot] = Run { at: from, len: to - from };
+    true
+}
+
+/// Joins the runs that `len` bytes in order reach, and counts the others from the end of that.
+///
+/// Gives that end, and whether any others are left.
+fn join(runs: &mut [Run; 4], len: u32) -> (u32, bool)
+    requires { (len ≤ 1073741824) × (spec.Within 1073741824 runs.old) }
+    ensures { spec.Joins runs.old runs.new len result.0 result.1 }
+{
+    let mut end = len;
+    let mut k = 0;
+    'reach: while k < 4 {
+        let run = runs[k];
+        if run.len != 0 && run.at <= end {
+            if end < run.at + run.len {
+                end = run.at + run.len;
+            }
+            runs[k] = Run { at: 0, len: 0 };
+            // What was beyond the end before may be in reach now.
+            k = 0;
+        } else {
+            k += 1;
+        }
+    }
+    let mut has_runs = false;
+    let mut j = 0;
+    'move: while j < 4 {
+        let run = runs[j];
+        if run.len != 0 {
+            runs[j] = Run { at: run.at - end, len: run.len };
+            has_runs = true;
+        }
+        j += 1;
+    }
+    (end, has_runs)
+}

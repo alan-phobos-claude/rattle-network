@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT
+
+//! Copies to and from a ring of bytes, whose end is followed by its start.
+
+ghost { use Rattle.tcp.specs.Ring as spec };
+
+/// Where an index of up to twice the ring's size falls.
+#[inline(always)]
+pub fn wrap(size: usize, index: usize) -> usize
+    ensures { result ≡ spec.wrap size index }
+{
+    if index >= size { index - size } else { index }
+}
+
+/// Writes `text` from `at` on.
+#[inline(always)]
+pub fn put(ring: &mut [u8], at: usize, text: &[u8])
+    requires start { at < length ring.old }
+    requires room { length text.now ≤ length ring.old }
+    ensures { spec.Written ring.old ring.new at text.now }
+{
+    let (front, back) = ring.split_at_mut(at);
+    if text.len() <= back.len() {
+        back.split_at_mut(text.len()).0.copy_from_slice(text);
+    } else {
+        let (first, second) = text.split_at(back.len());
+        back.copy_from_slice(first);
+        front.split_at_mut(second.len()).0.copy_from_slice(second);
+    }
+}
+
+/// The `count` bytes from `at` on, in up to two parts.
+#[inline(always)]
+pub fn parts(ring: &[u8], at: usize, count: usize) -> (&[u8], &[u8])
+    requires start { at < length ring.now }
+    requires size { count ≤ length ring.now }
+    ensures { spec.Reads ring.now at count (result.0.now ++ result.1.now) }
+{
+    let (front, back) = ring.split_at(at);
+    if count <= back.len() {
+        (back.split_at(count).0, front.split_at(0).0)
+    } else {
+        (back, front.split_at(count - back.len()).0)
+    }
+}
+
+/// Fills `out` with the bytes from `at` on.
+#[inline(always)]
+pub fn get(ring: &[u8], at: usize, out: &mut [u8])
+    requires start { at < length ring.now }
+    requires size { length out.old ≤ length ring.now }
+    ensures { spec.Reads ring.now at (length out.old) out.new }
+{
+    let (first, second) = parts(ring, at, out.len());
+    let (front, back) = out.split_at_mut(first.len());
+    front.copy_from_slice(first);
+    back.copy_from_slice(second);
+}

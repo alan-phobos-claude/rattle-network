@@ -3,6 +3,7 @@
 [package]
 name = "compare"
 version = "0.0.0"
+default-run = "compare"
 edition = "2024"
 publish = false
 

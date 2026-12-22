@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT
+
+//! The send buffer. It holds the application's bytes until the peer acknowledges them.
+//!
+//! Its bytes are in a ring that the caller keeps and passes to each call. SYN and FIN are not text, so the
+//! caller counts them.
+
+use crate::ring;
+use crate::seq;
+
+ghost { use Rattle.tcp.specs.Send as spec };
+
+#[derive(Clone, Copy)]
+pub struct Send {
+    /// The sequence number of the first byte here, which is SND.UNA once the SYN is acknowledged.
+    pub unacked: u32,
+    /// Where in the ring that byte is.
+    pub start: u32,
+    /// How many bytes are here, sent or not.
+    pub len: u32,
+    /// How many of them were sent, so SND.NXT is `unacked + sent`.
+    pub sent: u32,
+}
+
+impl Send {
+    /// An empty buffer whose first byte will have the sequence number `first`.
+    pub fn new(first: u32) -> Self
+        ensures { spec.Starts first result }
+    {
+        Send { unacked: first, start: 0, len: 0, sent: 0 }
+    }
+
+    /// Takes as much of `text` as fits, and gives how much that was.
+    #[inline(always)]
+    pub fn write(&mut self, ring: &mut [u8], text: &[u8]) -> usize
+        requires { spec.Sound (length ring.old) self.old }
+        ensures { spec.Accepts self.old self.new ring.old ring.new text.now result }
+    {
+        let room = ring.len() - self.len as usize;
+        let count = if text.len() < room { text.len() } else { room };
+        if count == 0 {
+            return 0;
+        }
+        let at = ring::wrap(ring.len(), (self.start + self.len) as usize);
+        ring::put(ring, at, text.split_at(count).0);
+        self.len += count as u32;
+        count
+    }
+
+    /// The text of a segment that starts `offset` bytes after `unacked`, in up to two parts.
+    #[inline(always)]
+    pub fn segment<'a>(&self, ring: &'a [u8], offset: u32, count: u32) -> (&'a [u8], &'a [u8])
+        requires sound { spec.Sound (length ring.now) self.now }
+        requires here { offset + count ≤ self.now.len }
+        ensures { spec.Carries self.now ring.now offset count (result.0.now ++ result.1.now) }
+    {
+        let at = ring::wrap(ring.len(), (self.start + offset) as usize);
+        ring::parts(ring, at, count as usize)
+    }
+
+    /// Copies the text of a segment that starts `offset` bytes after `unacked` to `out`, such as a packet's payload.
+    #[inline(always)]
+    pub fn copy(&self, ring: &[u8], offset: u32, out: &mut [u8])
+        requires sound { spec.Sound (length ring.now) self.now }
+        requires here { offset + length out.old ≤ self.now.len }
+        ensures { spec.Carries self.now ring.now offset (length out.old) out.new }
+    {
+        let at = ring::wrap(ring.len(), (self.start + offset) as usize);
+        ring::get(ring, at, out);
+    }
+
+    /// The sequence number of the byte `offset` bytes after `unacked`.
+    #[inline(always)]
+    pub fn sequence(&self, offset: u32) -> u32
+        ensures { result ≡ (self.now.unacked + offset) % 4294967296 }
+    {
+        self.unacked.wrapping_add(offset)
+    }
+
+    /// Counts `count` more bytes as sent.
+    #[inline(always)]
+    pub fn advance(&mut self, count: u32)
+        requires { self.old.sent + count ≤ self.old.len }
+        ensures { spec.Advances self.old self.new count }
+    {
+        self.sent += count;
+    }
+
+    /// Frees `count` bytes, which the peer acknowledged.
+    #[inline(always)]
+    pub fn free(&mut self, size: usize, count: u32)
+        requires sound { spec.Sound size self.old }
+        requires sent { count ≤ self.old.sent }
+        ensures { spec.Frees size self.old self.new count }
+    {
+        self.unacked = self.unacked.wrapping_add(count);
+        self.start = ring::wrap(size, (self.start + count) as usize) as u32;
+        self.len -= count;
+        self.sent -= count;
+    }
+
+    /// Frees what `ack` newly acknowledges, and gives how much that was. It is `None` for an acknowledgment of
+    /// nothing new or of what wasn't sent. While a FIN is in flight, use `seq::acked` and `free` instead.
+    #[inline(always)]
+    pub fn acknowledge(&mut self, size: usize, ack: u32) -> Option<u32>
+        requires { spec.Sound size self.old }
+        ensures { spec.Acknowledges size self.old self.new ack result }
+    {
+        let count = seq::acked(self.unacked, self.unacked.wrapping_add(self.sent), ack)?;
+        self.free(size, count);
+        Some(count)
+    }
+}

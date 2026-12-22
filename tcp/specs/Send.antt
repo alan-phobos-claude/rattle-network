@@ -1,0 +1,70 @@
+-- SPDX-License-Identifier: MIT
+
+-- The send buffer.
+--
+-- The application's stream is a function from positions, which never wrap, to bytes. `Holds stream una s ring` says
+-- that the peer has acknowledged everything before `una`, and that the buffer holds the stream from there on.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tcp.specs.Ring use byte
+from Rattle.tcp.specs.Seq use Acks, min
+from Rattle.tcp.types use send-Send as Send
+from native.List use get_or, length
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- SND.UNA =< SND.NXT =< the end of what is buffered.
+pub record Sound (size : ℕ) (s : Send) : Type 0 where
+  pub small : size ≤ 1073741824
+  pub start : s.start < size
+  pub fits : s.len ≤ size
+  pub sent : s.sent ≤ s.len
+
+pub record Holds (stream : ℕ → ℕ) (una : ℕ) (s : Send) (ring : List ℕ) : Type 0 where
+  pub unacked : s.unacked ≡ una % 4294967296
+  pub bytes : (n : ℕ) → n < s.len → byte ring (s.start + n) ≡ stream (una + n)
+
+pub record Starts (first : ℕ) (s : Send) : Type 0 where
+  pub unacked : s.unacked ≡ first
+  pub empty : s.len ≡ 0
+  pub sound : (size : ℕ) → 0 < size → size ≤ 1073741824 → Sound size s
+  pub holds : (stream : ℕ → ℕ) (ring : List ℕ) → first < 4294967296 → Holds stream first s ring
+
+-- The stream goes on with the text's first `count` bytes, and that is all that fits.
+pub record Accepts (old new : Send) (ring ring' : List ℕ) (text : List ℕ) (count : ℕ) : Type 0 where
+  pub all : count ≡ min (length text) (length ring - old.len)
+  pub size : length ring' ≡ length ring
+  pub sound : Sound (length ring) new
+  pub len : new.len ≡ old.len + count
+  pub sent : new.sent ≡ old.sent
+  pub holds : (stream : ℕ → ℕ) (una : ℕ)
+      → Holds stream una old ring
+      → ((i : ℕ) → i < count → get_or text i 0 ≡ stream (una + old.len + i))
+      → Holds stream una new ring'
+
+-- A segment's bytes are the stream's from its position on.
+pub record Carries (s : Send) (ring : List ℕ) (offset count : ℕ) (bytes : List ℕ) : Type 0 where
+  pub size : length bytes ≡ count
+  pub same : (stream : ℕ → ℕ) (una : ℕ) → Holds stream una s ring
+      → (i : ℕ) → i < count → get_or bytes i 0 ≡ stream (una + offset + i)
+
+pub record Advances (old new : Send) (count : ℕ) : Type 0 where
+  pub sent : new.sent ≡ old.sent + count
+  pub sound : (size : ℕ) → Sound size old → Sound size new
+  pub holds : (stream : ℕ → ℕ) (una : ℕ) (ring : List ℕ) → Holds stream una old ring → Holds stream una new ring
+
+pub record Frees (size : ℕ) (old new : Send) (count : ℕ) : Type 0 where
+  pub sound : Sound size new
+  pub len : new.len ≡ old.len - count
+  pub sent : new.sent ≡ old.sent - count
+  pub holds : (stream : ℕ → ℕ) (una : ℕ) (ring : List ℕ) → length ring ≡ size
+      → Holds stream una old ring → Holds stream (una + count) new ring
+
+abbrev pub Freed : (size : ℕ) (old new : Send) → Option ℕ → Type 0
+Freed size old new none = new ≡ old
+Freed size old new (some count) = Frees size old new count
+
+pub record Acknowledges (size : ℕ) (old new : Send) (ack : ℕ) (result : Option ℕ) : Type 0 where
+  pub acks : Acks old.unacked ((old.unacked + old.sent) % 4294967296) ack result
+  pub freed : Freed size old new result

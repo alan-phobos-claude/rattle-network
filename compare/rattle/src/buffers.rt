@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT
+
+//! The buffers by C's calling convention. The caller keeps their state in memory that is large enough.
+
+use core::slice::{from_raw_parts, from_raw_parts_mut};
+use tcp::receive::Receive;
+use tcp::send::Send;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_receive_new(receive: *mut Receive, next: u32) {
+    unsafe { *receive = Receive::new(next) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_receive_store(
+    receive: *mut Receive, ring: *mut u8, size: usize, seq: u32, text: *const u8, len: usize,
+) -> u32 {
+    unsafe { (*receive).store(from_raw_parts_mut(ring, size), seq, from_raw_parts(text, len)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_receive_read(
+    receive: *mut Receive, ring: *const u8, size: usize, out: *mut u8, len: usize,
+) -> usize {
+    unsafe { (*receive).read(from_raw_parts(ring, size), from_raw_parts_mut(out, len)) }
+}
+
+/// The next expected number, the readable bytes, the window, and `at` and `len` of each run.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_receive_state(receive: *const Receive, size: usize, state: *mut [u32; 11]) {
+    unsafe {
+        let r = *receive;
+        let n = r.runs;
+        *state = [
+            r.next, r.len, size as u32 - r.len, n[0].at, n[0].len, n[1].at, n[1].len, n[2].at, n[2].len, n[3].at,
+            n[3].len,
+        ];
+    }
+}
+
+/// Copies both parts of what is readable to `out`, and gives the first part's length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_receive_readable(
+    receive: *const Receive, ring: *const u8, size: usize, out: *mut u8,
+) -> usize {
+    unsafe {
+        let len = (*receive).len as usize;
+        let (first, second) = (*receive).readable(from_raw_parts(ring, size));
+        let (front, back) = from_raw_parts_mut(out, len).split_at_mut(first.len());
+        front.copy_from_slice(first);
+        back.copy_from_slice(second);
+        first.len()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_send_new(send: *mut Send, first: u32) {
+    unsafe { *send = Send::new(first) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_send_write(
+    send: *mut Send, ring: *mut u8, size: usize, text: *const u8, len: usize,
+) -> usize {
+    unsafe { (*send).write(from_raw_parts_mut(ring, size), from_raw_parts(text, len)) }
+}
+
+/// Copies a segment's text to `out`, by `copy` or by `segment`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_send_segment(
+    send: *const Send, ring: *const u8, size: usize, offset: u32, out: *mut u8, len: usize, copies: bool,
+) {
+    unsafe {
+        let (ring, out) = (from_raw_parts(ring, size), from_raw_parts_mut(out, len));
+        if copies {
+            (*send).copy(ring, offset, out);
+        } else {
+            let (first, second) = (*send).segment(ring, offset, len as u32);
+            let (front, back) = out.split_at_mut(first.len());
+            front.copy_from_slice(first);
+            back.copy_from_slice(second);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_send_advance(send: *mut Send, count: u32) {
+    unsafe { (*send).advance(count) };
+}
+
+/// Gives 0 for what `acknowledge` refuses.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_send_acknowledge(send: *mut Send, size: usize, ack: u32) -> u32 {
+    match unsafe { (*send).acknowledge(size, ack) } {
+        None => 0,
+        Some(count) => count,
+    }
+}
+
+/// SND.UNA, the bytes here and the bytes sent.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_send_state(send: *const Send, state: *mut [u32; 3]) {
+    unsafe { *state = [(*send).unacked, (*send).len, (*send).sent] };
+}

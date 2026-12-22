@@ -1,0 +1,103 @@
+-- SPDX-License-Identifier: MIT
+
+-- The send buffer's steps keep the application's stream in it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tcp.specs.Lemmas.Ring use byte-moved, inside-at, outside-at, wrapped
+from Rattle.tcp.specs.Ring use Reads, Written, byte, wrap
+from Rattle.tcp.specs.Send use Accepts, Carries, Frees, Sound
+from Rattle.tcp.specs.Seq use Acks, min
+from Rattle.tcp.types use send-Send as Send
+from native.List use get_or-take, length, length-take_of_le, take
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub accepts : (old : Send) (ring ring' text : List ℕ) (count : ℕ)
+    → Sound (length ring) old → 0 < count
+    → count ≡ min (length text) (length ring - old.len) → count ≤ length text → old.len + count ≤ length ring
+    → Written ring ring' (wrap (length ring) (old.start + old.len)) (take count text)
+    → Accepts old (record { unacked = old.unacked; start = old.start; len = old.len + count; sent = old.sent })
+        ring ring' text count
+accepts old ring ring' text count sound busy all whole fits written = record
+  { all = all
+  ; size = written.size
+  ; sound = record { small = sound.small; start = sound.start; fits = fits; sent = omega sound.sent }
+  ; len = refl
+  ; sent = refl
+  ; holds = λ stream una holds bytes. record
+      { unacked = holds.unacked
+      ; bytes = λ n lt. elim (split n) [
+          | inl low ↦
+              outside-at old.start old.len n written sound.start (omega (size, fits)) (omega (fits, busy))
+                (omega (low, fits)) (inl low)
+              ∙ holds.bytes n low
+          | inr high ↦
+              let i : n ≡ old.len + (n - old.len) = omega in
+              let lt' : n - old.len < count = omega in
+              ap (λ m. byte ring' (old.start + m)) i
+              ∙ ap (byte ring') (omega)
+              ∙ inside-at old.start old.len (n - old.len) written sound.start (omega (size, fits)) (omega (size, lt'))
+              ∙ get_or-take count text (n - old.len) 0 lt'
+              ∙ bytes (n - old.len) lt'
+              ∙ ap stream (let e : una + old.len + (n - old.len) ≡ una + n = omega in e)
+        ]
+      }
+  }
+  where
+    size : length (take count text) ≡ count
+    size = length-take_of_le count text whole
+    split : (n : ℕ) → (n < old.len) ⊎ (old.len ≤ n)
+    split n = omega
+
+pub carries : (s : Send) (ring : List ℕ) (offset count : ℕ) (bytes : List ℕ)
+    → Sound (length ring) s → offset + count ≤ s.len
+    → Reads ring (wrap (length ring) (s.start + offset)) count bytes
+    → Carries s ring offset count bytes
+carries s ring offset count bytes sound here reads = record
+  { size = reads.size
+  ; same = λ stream una holds i lt.
+      reads.same i lt
+      ∙ byte-moved ring (s.start + offset) i (omega (sound.start, sound.fits, here, lt))
+      ∙ ap (byte ring) (let e : s.start + offset + i ≡ s.start + (offset + i) = omega in e)
+      ∙ holds.bytes (offset + i) (omega (here, lt))
+      ∙ ap stream (let e : una + (offset + i) ≡ una + offset + i = omega in e)
+  }
+
+pub frees : (size : ℕ) (old : Send) (count : ℕ) → Sound size old → count ≤ old.sent
+    → Frees size old (record
+        { unacked = (old.unacked + count) % 4294967296
+        ; start = wrap size (old.start + count)
+        ; len = old.len - count
+        ; sent = old.sent - count
+        }) count
+frees size old count sound sent = record
+  { sound = record
+      { small = sound.small
+      ; start = wrapped size (old.start + count) (omega (sound.start, sound.fits, sound.sent, sent, positive))
+      ; fits = omega sound.fits
+      ; sent = omega sound.sent
+      }
+  ; len = refl
+  ; sent = refl
+  ; holds = λ stream una ring size-is holds. record
+      { unacked = omega holds.unacked
+      ; bytes = λ n lt.
+          ap (λ size. byte ring (wrap size (old.start + count) + n)) (sym size-is)
+          ∙ byte-moved ring (old.start + count) n (omega (size-is, sound.start, sound.fits, lt))
+          ∙ ap (byte ring) (let e : old.start + count + n ≡ old.start + (count + n) = omega in e)
+          ∙ holds.bytes (count + n) (omega lt)
+          ∙ ap stream (let e : una + (count + n) ≡ una + count + n = omega in e)
+      }
+  }
+  where
+    positive : 0 < size
+    positive = omega sound.start
+
+-- What is newly acknowledged was sent.
+pub acked-sent : (unacked sent ack count : ℕ) → unacked < 4294967296 → sent < 4294967296
+    → Acks unacked ((unacked + sent) % 4294967296) ack (some count) → count ≤ sent
+acked-sent unacked sent ack count small few acks =
+    let moves = acks unacked (unacked + sent) (omega small) refl omega (omega few) in
+    omega moves.2

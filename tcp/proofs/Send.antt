@@ -1,0 +1,58 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Send ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌%◌, ◌≤◌
+from Rattle.tcp.crate.needs use
+    send-impl-Send-acknowledge-free-requires-clause-sent-goal, send-impl-Send-copy-returns-goal,
+    send-impl-Send-free-returns-goal, send-impl-Send-segment-returns-goal, send-impl-Send-write-returns-goal
+from Rattle.tcp.specs.Lemmas.Send use acked-sent, accepts, carries, frees
+from Rattle.tcp.specs.Ring use wrap
+from Rattle.tcp.specs.Seq use min
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from native.List use length, take
+from std.Path use ◌≡◌
+
+pub send-impl-Send-write-returns {𝓁} : send-impl-Send-write-returns-goal {𝓁}
+send-impl-Send-write-returns known =
+  let old = known.args.self.old in
+  let ring = known.args.ring.old in
+  let text = known.args.text.now in
+  let count = known.if-len-room.count in
+  let all : count ≡ min (length text) (length ring - old.len) =
+    elim known.if-len-room.branch [ inl way ↦ grind | inr way ↦ grind ] in
+  let at : known.wrap-at.result ≡ wrap (length ring) (old.start + old.len) = grind_qf in
+  let fits : (count ≤ length text) × (count ≤ length ring - old.len) = grind only (all) in
+  rw (known.end-self, known.end-ring)
+    (accepts old ring known.borrow-put.new text count known.requires omega all fits.0
+      (omega (fits.1, known.requires.fits))
+      (rw (at, known.split_at.ensures.front) at known.put.ensures.value))
+
+pub send-impl-Send-segment-returns {𝓁} : send-impl-Send-segment-returns-goal {𝓁}
+send-impl-Send-segment-returns known =
+  carries known.args.self.now known.args.ring.now known.args.offset known.args.count _
+    known.requires.sound known.requires.here
+    (rw (known.wrap-at.ensures.value, known.len.ensures.value) at known.parts.ensures.value)
+
+pub send-impl-Send-copy-returns {𝓁} : send-impl-Send-copy-returns-goal {𝓁}
+send-impl-Send-copy-returns known =
+  rw known.end-out
+    (carries known.args.self.now known.args.ring.now known.args.offset (length known.args.out.old) known.borrow-get.new
+      known.requires.sound known.requires.here
+      (rw (known.wrap-at.ensures.value, known.len.ensures.value) at known.get.ensures.value))
+
+pub send-impl-Send-free-returns {𝓁} : send-impl-Send-free-returns-goal {𝓁}
+send-impl-Send-free-returns known =
+  let next : known.wrapping_add-unacked.result ≡ (known.args.self.old.unacked + known.args.count) % 4294967296 =
+    grind_qf in
+  rw (known.end-self, next, known.wrap.ensures.value)
+    (frees known.args.size known.args.self.old known.args.count known.requires.sound known.requires.sent)
+
+pub send-impl-Send-acknowledge-free-requires-clause-sent {𝓁} : send-impl-Send-acknowledge-free-requires-clause-sent-goal {𝓁}
+send-impl-Send-acknowledge-free-requires-clause-sent known =
+  let next : known.wrapping_add.result ≡ (known.args.self.old.unacked + known.args.self.old.sent) % 4294967296 =
+    grind_qf in
+  acked-sent known.args.self.old.unacked known.args.self.old.sent known.args.ack known.in_ok-count.field-0
+    omega omega
+    (rw (next, known.in_ok-count.is) at known.acked-count.ensures.value)

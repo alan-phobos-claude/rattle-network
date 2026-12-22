@@ -5,6 +5,7 @@
 //! RATTLE_SO is the shared object with Rattle's code. With SMOLTCP set to a checkout of smoltcp, the tests also
 //! take the packets of its fuzzer's corpus.
 
+mod buffers;
 mod smoltcp_checksum;
 mod tcp;
 mod transport;
@@ -251,6 +252,7 @@ fn main() {
         test();
         transport::test();
         tcp::test();
+        buffers::test();
     }
     if what.as_deref() != Some("test") {
         bench();

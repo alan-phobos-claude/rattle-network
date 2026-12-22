@@ -1,0 +1,219 @@
+-- SPDX-License-Identifier: MIT
+
+-- Where each byte of a ring is after a write, and where a read finds it.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tcp.specs.Ring use Reads, Written, byte, wrap
+from native.List use
+    drop, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length, length-append, length-drop,
+    length-take_of_le, take
+from std.List use List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub wrap-low : (size index : ℕ) → index < size → wrap size index ≡ index
+wrap-low size index lt = grind
+
+pub wrap-high : (size index : ℕ) → size ≤ index → wrap size index ≡ index - size
+wrap-high size index le = grind
+
+pub wrapped : (size index : ℕ) → index < 2 * size → wrap size index < size
+wrapped size index lt = grind
+
+-- ---- A list whose part from `at` on is replaced
+
+abbrev pub patched : (ring : List ℕ) (at : ℕ) (text : List ℕ) → List ℕ
+patched ring at text = take at ring ++ (text ++ drop (length text) (drop at ring))
+
+pub length-patched : (ring : List ℕ) (at : ℕ) (text : List ℕ) → at + length text ≤ length ring
+    → length (patched ring at text) ≡ length ring
+length-patched ring at text fits = grind (length-append, length-drop, length-take_of_le)
+
+pub patched-before : (ring : List ℕ) (at : ℕ) (text : List ℕ) (j : ℕ) → at ≤ length ring → j < at
+    → get_or (patched ring at text) j 0 ≡ get_or ring j 0
+patched-before ring at text j fits lt = grind (get_or-append, get_or-take, length-take_of_le)
+
+pub patched-inside : (ring : List ℕ) (at : ℕ) (text : List ℕ) (i : ℕ) → at ≤ length ring → i < length text
+    → get_or (patched ring at text) (at + i) 0 ≡ get_or text i 0
+patched-inside ring at text i fits lt = grind (get_or-append, get_or-append_right, length-take_of_le)
+
+pub patched-after : (ring : List ℕ) (at : ℕ) (text : List ℕ) (j : ℕ) → at ≤ length ring → at + length text ≤ j
+    → get_or (patched ring at text) j 0 ≡ get_or ring j 0
+patched-after ring at text j fits le = grind (get_or-append_right, get_or-drop, length-take_of_le)
+
+-- Written to the end and from the start on. The text is longer than the ring's rest.
+abbrev pub around : (ring : List ℕ) (at : ℕ) (text : List ℕ) → List ℕ
+around ring at text =
+    (drop (length ring - at) text ++ drop (length (drop (length ring - at) text)) (take at ring))
+    ++ take (length ring - at) text
+
+pub length-around : (ring : List ℕ) (at : ℕ) (text : List ℕ)
+    → at < length ring → length text ≤ length ring → length ring < at + length text
+    → length (around ring at text) ≡ length ring
+length-around ring at text start room long = grind (length-append, length-drop, length-take_of_le)
+
+pub around-first : (ring : List ℕ) (at : ℕ) (text : List ℕ) (j : ℕ)
+    → at < length ring → length text ≤ length ring → length ring < at + length text
+    → j < length text - (length ring - at)
+    → get_or (around ring at text) j 0 ≡ get_or text (length ring - at + j) 0
+around-first ring at text j start room long lt =
+    grind (get_or-append, get_or-drop, length-append, length-drop, length-take_of_le)
+
+pub around-between : (ring : List ℕ) (at : ℕ) (text : List ℕ) (j : ℕ)
+    → at < length ring → length text ≤ length ring → length ring < at + length text
+    → length text - (length ring - at) ≤ j → j < at
+    → get_or (around ring at text) j 0 ≡ get_or ring j 0
+around-between ring at text j start room long from to =
+    grind (get_or-append, get_or-append_right, get_or-take, get_or-drop, length-append, length-drop, length-take_of_le)
+
+pub around-last : (ring : List ℕ) (at : ℕ) (text : List ℕ) (i : ℕ)
+    → at < length ring → length text ≤ length ring → length ring < at + length text
+    → i < length ring - at
+    → get_or (around ring at text) (at + i) 0 ≡ get_or text i 0
+around-last ring at text i start room long lt =
+    grind (get_or-append_right, get_or-take, length-append, length-drop, length-take_of_le)
+
+-- ---- What `put` and `parts` do
+
+at-low : (ring : List ℕ) (j : ℕ) → j < length ring → byte ring j ≡ get_or ring j 0
+at-low ring j lt = ap (λ k. get_or ring k 0) (wrap-low (length ring) j lt)
+
+at-high : (ring : List ℕ) (j : ℕ) → length ring ≤ j → byte ring j ≡ get_or ring (j - length ring) 0
+at-high ring j le = ap (λ k. get_or ring k 0) (wrap-high (length ring) j le)
+
+pub written-straight : (ring : List ℕ) (at : ℕ) (text : List ℕ)
+    → at < length ring → at + length text ≤ length ring → Written ring (patched ring at text) at text
+written-straight ring at text start fits = record
+  { size = size
+  ; inside = λ i lt.
+      at-low new (at + i) (omega (size, fits, lt)) ∙ patched-inside ring at text i (omega start) lt
+  ; outside = λ i from to. elim (split i) [
+      | inl low ↦ at-low new (at + i) (omega (size, low))
+          ∙ patched-after ring at text (at + i) (omega start) (omega from)
+          ∙ sym (at-low ring (at + i) low)
+      | inr high ↦ at-high new (at + i) (omega (size, high))
+          ∙ ap (λ n. get_or new (at + i - n) 0) size
+          ∙ patched-before ring at text (at + i - length ring) (omega start) (omega (to, start, high))
+          ∙ sym (at-high ring (at + i) high)
+    ]
+  }
+  where
+    new : List ℕ
+    new = patched ring at text
+    size : length new ≡ length ring
+    size = length-patched ring at text fits
+    split : (i : ℕ) → (at + i < length ring) ⊎ (length ring ≤ at + i)
+    split i = omega
+
+pub written-around : (ring : List ℕ) (at : ℕ) (text : List ℕ)
+    → at < length ring → length text ≤ length ring → length ring < at + length text
+    → Written ring (around ring at text) at text
+written-around ring at text start room long = record
+  { size = size
+  ; inside = λ i lt. elim (split i) [
+      | inl low ↦ at-low new (at + i) (omega (size, low)) ∙ around-last ring at text i start room long (omega low)
+      | inr high ↦ at-high new (at + i) (omega (size, high))
+          ∙ ap (λ n. get_or new (at + i - n) 0) size
+          ∙ around-first ring at text (at + i - length ring) start room long (omega (lt, high, start))
+          ∙ ap (λ k. get_or text k 0) (omega (high, start))
+    ]
+  ; outside = λ i from to. let high : length ring ≤ at + i = omega in
+      at-high new (at + i) (omega (size, high))
+      ∙ ap (λ n. get_or new (at + i - n) 0) size
+      ∙ around-between ring at text (at + i - length ring) start room long (omega (from, high)) (omega (to, start, high))
+      ∙ sym (at-high ring (at + i) high)
+  }
+  where
+    new : List ℕ
+    new = around ring at text
+    size : length new ≡ length ring
+    size = length-around ring at text start room long
+    split : (i : ℕ) → (at + i < length ring) ⊎ (length ring ≤ at + i)
+    split i = omega
+
+pub reads-straight : (ring : List ℕ) (at count : ℕ)
+    → at < length ring → at + count ≤ length ring
+    → Reads ring at count (take count (drop at ring) ++ take 0 (take at ring))
+reads-straight ring at count start fits = record
+  { size = grind (length-append, length-drop, length-take_of_le)
+  ; same = λ i lt.
+      grind (get_or-append, get_or-take, get_or-drop, length-drop, length-take_of_le)
+      ∙ sym (at-low ring (at + i) (omega (lt, fits)))
+  }
+
+pub reads-around : (ring : List ℕ) (at count : ℕ)
+    → at < length ring → count ≤ length ring → length ring < at + count
+    → Reads ring at count (drop at ring ++ take (count - length (drop at ring)) (take at ring))
+reads-around ring at count start room long = record
+  { size = grind (length-append, length-drop, length-take_of_le)
+  ; same = λ i lt. elim (split i) [
+      | inl low ↦ grind (get_or-append, get_or-drop, length-drop) ∙ sym (at-low ring (at + i) low)
+      | inr high ↦
+          get_or-append_right (drop at ring) rest 0 i (omega (length-drop at ring, high))
+          ∙ grind (get_or-take, length-drop, length-take_of_le)
+          ∙ sym (at-high ring (at + i) high)
+    ]
+  }
+  where
+    rest : List ℕ
+    rest = take (count - length (drop at ring)) (take at ring)
+    split : (i : ℕ) → (at + i < length ring) ⊎ (length ring ≤ at + i)
+    split i = omega
+
+-- ---- Offsets from a start that has moved on
+
+-- The byte `x` after `start` is where `wrap` says.
+pub byte-moved : (ring : List ℕ) (j n : ℕ) → j + n < 2 * length ring
+    → byte ring (wrap (length ring) j + n) ≡ byte ring (j + n)
+byte-moved ring j n lt = elim split [
+    | inl low ↦ ap (λ w. byte ring (w + n)) (wrap-low (length ring) j low)
+    | inr high ↦ ap (λ w. byte ring (w + n)) (wrap-high (length ring) j high)
+        ∙ at-low ring (j - length ring + n) (omega (lt, high))
+        ∙ ap (λ k. get_or ring k 0) (let e : j - length ring + n ≡ j + n - length ring = omega in e)
+        ∙ sym (at-high ring (j + n) (omega high))
+  ]
+  where
+    split : (j < length ring) ⊎ (length ring ≤ j)
+    split = omega
+
+-- What is `x` after the start was written, for `x` in the ring's size.
+pub inside-at : {old new : List ℕ} {text : List ℕ} (start x i : ℕ)
+    → Written old new (wrap (length old) (start + x)) text
+    → start < length old → x + length text ≤ length old → i < length text
+    → byte new (start + x + i) ≡ get_or text i 0
+inside-at {old} {new} {text} start x i written first room lt =
+    sym (ap (λ size. byte new (wrap size (start + x) + i)) (sym written.size)
+      ∙ byte-moved new (start + x) i (omega (written.size, first, room, lt)))
+    ∙ written.inside i lt
+
+-- An offset `p` that lies `i` after `x`, perhaps once around, is in the same place.
+same-place : (size start x p i : ℕ) → start < size → x < size → p < size → i < size
+    → (x + i ≡ p) ⊎ (x + i ≡ size + p)
+    → wrap size (wrap size (start + x) + i) ≡ wrap size (start + p)
+same-place size start x p i first lt lt' few (inl near) = grind
+same-place size start x p i first lt lt' few (inr far) = grind
+
+outside-by : (old new text : List ℕ) (start x p i : ℕ)
+    → Written old new (wrap (length old) (start + x)) text
+    → start < length old → x < length old → p < length old
+    → (x + i ≡ p) ⊎ (x + i ≡ length old + p) → length text ≤ i → i < length old
+    → byte new (start + p) ≡ byte old (start + p)
+outside-by old new text start x p i written first lt lt' where-i from to =
+    let place : wrap (length old) (wrap (length old) (start + x) + i) ≡ wrap (length old) (start + p) =
+      same-place (length old) start x p i first lt lt' to where-i in
+    ap (λ size. get_or new (wrap size (start + p)) 0) written.size
+    ∙ ap (λ k. get_or new k 0) (sym place)
+    ∙ ap (λ size. get_or new (wrap size (wrap (length old) (start + x) + i)) 0) (sym written.size)
+    ∙ written.outside i from to
+    ∙ ap (λ k. get_or old k 0) place
+
+-- What is `p` after the start wasn't written.
+pub outside-at : {old new : List ℕ} {text : List ℕ} (start x p : ℕ)
+    → Written old new (wrap (length old) (start + x)) text
+    → start < length old → x + length text ≤ length old → x < length old → p < length old
+    → (p < x) ⊎ (x + length text ≤ p)
+    → byte new (start + p) ≡ byte old (start + p)
+outside-at {old} {new} {text} start x p written first room lt lt' (inl before) =
+    outside-by old new text start x p (length old + p - x) written first lt lt' (inr omega) omega omega
+outside-at {old} {new} {text} start x p written first room lt lt' (inr after) =
+    outside-by old new text start x p (p - x) written first lt lt' (inl omega) omega omega

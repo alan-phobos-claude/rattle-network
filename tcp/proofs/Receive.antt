@@ -1,0 +1,172 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod Receive ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.tcp.crate.needs use
+    receive-impl-Receive-consume-returns-goal, receive-impl-Receive-new-returns-goal,
+    receive-impl-Receive-read-returns-goal, receive-impl-Receive-store-prove-goal,
+    receive-impl-Receive-store-returns-goal, receive-impl-Receive-store-returns-then-at-ne0-goal,
+    receive-join-reach-preserved-goal, receive-note-returns-goal, receive-note-runs-init-goal,
+    receive-note-runs-preserved-goal
+from Rattle.tcp.specs.Lemmas.Receive use consumes, delivers, kept, part-fits, starts, stores-early, stores-next
+from Rattle.tcp.specs.Lemmas.Runs use
+    joins-none, noted, noting-apart, noting-free, noting-joined, noting-starts, reaching-joined, reaching-next, run-is
+from Rattle.tcp.specs.Receive use Joins, run
+from Rattle.tcp.specs.Ring use wrap
+from Rattle.tcp.specs.Seq use min
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from native.List use drop, length, length-take_of_le
+from std.List use ◌++◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+pub receive-impl-Receive-new-returns {𝓁} : receive-impl-Receive-new-returns-goal {𝓁}
+receive-impl-Receive-new-returns known = starts known.args.next
+
+-- ---- `store`
+
+pub receive-impl-Receive-store-prove {𝓁} : receive-impl-Receive-store-prove-goal {𝓁}
+receive-impl-Receive-store-prove known =
+  rw (known.len.ensures.value, known.len-2.ensures.value) at
+    (part-fits known.args.self.old.next (known.len.result - known.args.self.old.len) known.args.seq known.len-2.result
+      known.part-part.result omega omega known.part-part.ensures.value omega)
+
+pub receive-impl-Receive-store-returns-then-at-ne0 {𝓁} : receive-impl-Receive-store-returns-then-at-ne0-goal {𝓁}
+receive-impl-Receive-store-returns-then-at-ne0 known =
+  let old = known.args.self.old in
+  let ring = known.args.ring.old in
+  let part = known.part-part.result in
+  let text = known.args.text.now in
+  let at : known.wrap-at.result ≡ wrap (length ring) (old.start + old.len + part.at) = grind_qf in
+  let bytes : known.split_at-text.result.0.now ≡ kept part text = grind_qf in
+  rw (known.end-self, known.end-ring)
+    (stores-early old ring known.borrow-put.new text known.args.seq part known.requires.sound
+      (rw (known.len.ensures.value, known.len-2.ensures.value) at known.part-part.ensures.value)
+      omega known.prove
+      (rw (at, bytes) at known.put.ensures.value)
+      known.borrow-note.new known.note.result omega known.note.ensures.value)
+
+pub receive-impl-Receive-store-returns {𝓁} : receive-impl-Receive-store-returns-goal {𝓁}
+receive-impl-Receive-store-returns known =
+  let old = known.args.self.old in
+  let ring = known.args.ring.old in
+  let part = known.part-part.result in
+  let text = known.args.text.now in
+  let after = known.if-has_runs in
+  let at : known.wrap-at.result ≡ wrap (length ring) (old.start + old.len + part.at) = grind_qf in
+  let bytes : known.split_at-text.result.0.now ≡ kept part text = grind_qf in
+  let next : known.wrapping_add-next.result ≡ (old.next + after.more) % 4294967296 = grind_qf in
+  let joins : Joins old.runs after.self-runs part.keep after.more after.self-has_runs =
+    elim after.branch [
+      | inl way ↦ rw (way.self-has_runs-is, way.self-runs-is, way.more-is) way.join-end.ensures.value
+      | inr way ↦
+          rw (way.self-has_runs-is, way.self-runs-is, way.more-is, way.if-has_runs.is)
+            (joins-none old.runs part.keep (known.requires.sound.unused way.if-has_runs.is))
+    ] in
+  rw (known.end-self, known.end-ring, next)
+    (stores-next old ring known.borrow-put.new text known.args.seq part known.requires.sound
+      (rw (known.len.ensures.value, known.len-2.ensures.value) at known.part-part.ensures.value)
+      omega known.prove
+      (rw (at, bytes) at known.put.ensures.value)
+      after.self-runs after.more after.self-has_runs known.if-at-ne0.is joins)
+
+-- ---- Reading
+
+pub receive-impl-Receive-consume-returns {𝓁} : receive-impl-Receive-consume-returns-goal {𝓁}
+receive-impl-Receive-consume-returns known =
+  rw (known.end-self, known.wrap.ensures.value)
+    (consumes known.args.size known.args.self.old known.args.count known.requires.sound known.requires.some)
+
+pub receive-impl-Receive-read-returns {𝓁} : receive-impl-Receive-read-returns-goal {𝓁}
+receive-impl-Receive-read-returns known =
+  let out = known.args.out.old in
+  let count = known.if-len-len.count in
+  let all : count ≡ min (length out) known.args.self.old.len =
+    elim known.if-len-len.branch [ inl way ↦ grind | inr way ↦ grind ] in
+  let fits : count ≤ length out = grind only (all) in
+  let size : length known.split_at_mut.result.0.old ≡ count =
+    ap length known.split_at_mut.ensures.front ∙ length-take_of_le count out fits in
+  let bytes : known.args.out.new ≡ known.borrow-get.new ++ drop count out = grind_qf in
+  delivers known.args.self.old known.args.self.new known.args.ring.now out known.borrow-get.new known.args.out.new count
+    known.requires all
+    (rw size at known.get.ensures.value)
+    bytes
+    (rw known.len-2.ensures.value at known.consume.ensures.value)
+
+-- ---- `note`
+
+pub receive-note-runs-init {𝓁} : receive-note-runs-init-goal {𝓁}
+receive-note-runs-init known = noting-starts known.args.runs.old known.args.at known.args.len known.requires.some.0
+
+pub receive-note-runs-preserved {𝓁} : receive-note-runs-preserved-goal {𝓁}
+receive-note-runs-preserved known =
+  let k = known.runs.k in
+  let r = known.element-runs.value in
+  let lt = known.runs-test.is in
+  let here : run known.runs.runs k ≡ r = run-is known.runs.runs k r omega known.element-runs.is in
+  let after = known.if-len-eq0 in
+  elim after.branch [
+    | inl way ↦
+        rw (way.runs-is, way.from-is, way.to-is, way.slot-is, known.k.is) (noting-free k lt known.runs.invariant)
+    | inr way ↦
+        let busy : 0 < (run known.runs.runs k).len = rw here (omega way.if-len-eq0.is) in
+        elim way.after-if-at-to.branch [
+          | inl touch ↦
+              let from = touch.if-at-from.from in
+              let to = touch.if-to-at.to in
+              let low : (from ≤ known.runs.from) × (from ≤ r.at) × ((from ≡ known.runs.from) ⊎ (from ≡ r.at)) =
+                elim touch.if-at-from.branch [
+                  | inl way ↦ (omega way, omega way, inr way.from-is)
+                  | inr way ↦ (omega way, omega way, inl way.from-is)
+                ] in
+              let high : (known.runs.to ≤ to) × (r.at + r.len ≤ to) × ((to ≡ known.runs.to) ⊎ (to ≡ r.at + r.len)) =
+                elim touch.if-to-at.branch [
+                  | inl way ↦ (omega way, omega way, inr (way.to-is ∙ way.to.is))
+                  | inr way ↦ (omega way, omega way, inl way.to-is)
+                ] in
+              rw (way.runs-is, way.from-is, way.to-is, way.slot-is, touch.runs-is, touch.from-is, touch.to-is,
+                  touch.slot-is, known.k.is)
+                (noting-joined k from to lt omega low.0 (rw here low.1) (rw here low.2) high.0 (rw here high.1)
+                  (rw here high.2) busy (rw here touch.if-at-to.is) (rw here touch.if-from-at.is) known.runs.invariant)
+          | inr apart ↦
+              rw (way.runs-is, way.from-is, way.to-is, way.slot-is, apart.runs-is, apart.from-is, apart.to-is,
+                  apart.slot-is, known.k.is)
+                (noting-apart k lt busy known.runs.invariant)
+        ]
+  ]
+
+pub receive-note-returns {𝓁} : receive-note-returns-goal {𝓁}
+receive-note-returns known =
+  let slot : known.runs.slot < 4 = omega (known.runs.invariant.place, known.if-slot-eq4.is) in
+  rw known.end-runs (noted omega slot known.runs.invariant)
+
+-- ---- `join`
+
+pub receive-join-reach-preserved {𝓁} : receive-join-reach-preserved-goal {𝓁}
+receive-join-reach-preserved known =
+  let k = known.reach.k in
+  let r = known.element-runs.value in
+  let lt = known.reach-test.is in
+  let here : run known.reach.runs k ≡ r = run-is known.reach.runs k r omega known.element-runs.is in
+  let after = known.after-if-len-ne0 in
+  elim after.branch [
+    | inl way ↦
+        let end = way.if-end-at.end in
+        let more : (known.reach.end ≤ end) × (r.at + r.len ≤ end) × ((end ≡ known.reach.end) ⊎ (end ≡ r.at + r.len)) =
+          elim way.if-end-at.branch [
+            | inl far ↦ (omega far, omega far, inr (far.end-is ∙ far.end.is))
+            | inr near ↦ (omega near, omega near, inl near.end-is)
+          ] in
+        rw (way.runs-is, way.end-is, way.k-is)
+          (reaching-joined k end lt omega (rw here (omega way.if-len-ne0.is)) (rw here way.if-at-end.is) more.0
+            (rw here more.1) (rw here more.2) known.reach.invariant)
+    | inr way ↦
+        let apart : 0 < r.len → known.reach.end < r.at =
+          elim way.not-then-len-ne0.branch [
+            | inl none ↦ λ busy. absurd (omega (busy, none.if-len-ne0.is))
+            | inr far ↦ λ _. far.if-at-end.is
+          ] in
+        rw (way.runs-is, way.end-is, way.k-is, way.k.is)
+          (reaching-next k lt (rw here apart) known.reach.invariant)
+  ]
