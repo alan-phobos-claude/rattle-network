@@ -1,0 +1,56 @@
+-- SPDX-License-Identifier: MIT
+
+-- Sequence numbers, RFC 9293, 3.4.
+--
+-- A byte has a position in its stream, which never wraps. Its sequence number is that position modulo 2 ^ 32,
+-- where the stream starts at the initial sequence number. What a receiver does is defined on positions.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tcp.types use seq-Part as Part
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub min : ℕ → ℕ → ℕ
+min a b = cond (ltb a b) a b
+
+-- Whatever the positions are, if they have these numbers and are at most 2 ^ 31 apart, then the part is what
+-- of the segment lies in the window: it skips what comes before `next` and stops where the window ends.
+abbrev pub Takes : (next window seq len : ℕ) → Part → Type 0
+Takes next window seq len part =
+    (expected start : ℕ)
+    → expected % 4294967296 ≡ next
+    → start % 4294967296 ≡ seq
+    → start < expected + 2147483648
+    → expected ≤ start + 2147483648
+    → (part.skip ≡ expected - start)
+      × (part.at ≡ start - expected)
+      × (part.keep ≡ min (len - (expected - start)) (window - (start - expected)))
+
+-- RCV.NXT =< seq < RCV.NXT + RCV.WND, modulo 2 ^ 32.
+abbrev pub in_window : (next window seq : ℕ) → Bool
+in_window next window seq = ltb ((seq + 4294967296 - next) % 4294967296) window
+
+-- The table in 3.10.7.4.
+abbrev pub is_acceptable : (next window seq len : ℕ) → Bool
+is_acceptable next window seq len =
+    cond (eqb len 0)
+      (cond (eqb window 0) (eqb seq next) (in_window next window seq))
+      (not (eqb window 0)
+        && (in_window next window seq || in_window next window ((seq + len - 1) % 4294967296)))
+
+-- An acknowledgment that moves SND.UNA by `count`, or one that covers nothing new that was sent.
+abbrev pub Moves : (una nxt ack : ℕ) → Option ℕ → Type 0
+Moves una nxt ack (some count) = ((una + count) % 4294967296 ≡ ack) × (0 < count) × (una + count ≤ nxt)
+Moves una nxt ack none = (at : ℕ) → at % 4294967296 ≡ ack → una < at → nxt < at
+
+-- SND.UNA < SEG.ACK =< SND.NXT on positions, with less than 2 ^ 32 of them in flight.
+abbrev pub Acks : (unacked next ack : ℕ) → Option ℕ → Type 0
+Acks unacked next ack result =
+    (una nxt : ℕ)
+    → una % 4294967296 ≡ unacked
+    → nxt % 4294967296 ≡ next
+    → una ≤ nxt
+    → nxt < una + 4294967296
+    → Moves una nxt ack result

@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT
+
+//! TCP, by RFC 9293.
+
+#![total]
+
+pub mod seq;

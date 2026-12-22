@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MIT
+
+//! Sequence numbers, which are positions in a stream modulo 2^32.
+
+ghost { use Rattle.tcp.specs.Seq as spec };
+
+/// The part of a segment's text that a receiver takes.
+#[derive(Clone, Copy)]
+pub struct Part {
+    /// How many bytes at the start it already has.
+    pub skip: u32,
+    /// How far beyond the next expected byte the part starts. It is 0 for text in order.
+    pub at: u32,
+    /// The part's length, or 0 if there is nothing to take.
+    pub keep: u32,
+}
+
+/// What to take of `len` bytes at `seq`, when `next` is expected and `window` bytes are free.
+pub fn part(next: u32, window: u32, seq: u32, len: u32) -> Part
+    ensures { spec.Takes next window seq len result }
+{
+    let ahead = seq.wrapping_sub(next);
+    let (skip, at) = if ahead < 2147483648 { (0, ahead) } else { (next.wrapping_sub(seq), 0) };
+    let new = len.saturating_sub(skip);
+    let room = window.saturating_sub(at);
+    Part { skip, at, keep: if new < room { new } else { room } }
+}
+
+/// The test of RFC 9293, 3.10.7.4. `len` counts SYN and FIN.
+pub fn is_acceptable(next: u32, window: u32, seq: u32, len: u32) -> bool
+    ensures { result ≡ spec.is_acceptable next window seq len }
+{
+    let first = seq.wrapping_sub(next);
+    if len == 0 {
+        return if window == 0 { first == 0 } else { first < window };
+    }
+    let last = first.wrapping_add(len - 1);
+    window != 0 && (first < window || last < window)
+}
+
+/// How many positions `ack` newly acknowledges, or `None` if nothing up to `next` is new in it.
+pub fn acked(unacked: u32, next: u32, ack: u32) -> Option<u32>
+    ensures { spec.Acks unacked next ack result }
+{
+    let count = ack.wrapping_sub(unacked);
+    if count != 0 && count <= next.wrapping_sub(unacked) { Some(count) } else { None }
+}

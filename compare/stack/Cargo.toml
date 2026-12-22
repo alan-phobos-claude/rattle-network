@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "stack"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[workspace]
