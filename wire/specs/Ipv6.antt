@@ -1,0 +1,54 @@
+-- SPDX-License-Identifier: MIT
+
+-- The fixed IPv6 header, as RFC 8200 defines it in 3.
+--
+-- Extension headers are not walked. `next_header` is what the fixed header says, so it can name an extension header
+-- instead of UDP or TCP, and the payload then starts with that. A caller that knows no extension headers has to drop
+-- such a packet, or answer it as RFC 8200, 4 says. A payload length of 0 is taken as it is: jumbograms (RFC 2675)
+-- are not supported. The version, and whether the payload is there, are all that is checked: this header has no
+-- checksum. Whether to drop an address or a hop limit is for the caller to decide.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.wire.specs.Ipv4 use u8_at, u16_at
+from Rattle.wire.types use ipv6-Header as Header
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- The packet may be longer, since Ethernet pads short frames.
+abbrev pub is_valid : List ℕ → Bool
+is_valid packet =
+    leb 40 (length packet)
+    && eqb (u8_at packet 0 / 16) 6
+    && leb (40 + u16_at packet 4) (length packet)
+
+-- The version, the traffic class and the flow label have 4, 8 and 20 bits.
+abbrev pub fields : List ℕ → Header
+fields packet = record {
+  traffic_class = u8_at packet 0 % 16 * 16 + u8_at packet 1 / 16;
+  flow_label = u8_at packet 1 % 16 * 65536 + u16_at packet 2;
+  payload_len = u16_at packet 4;
+  next_header = u8_at packet 6;
+  hop_limit = u8_at packet 7;
+  source = take 16 (drop 8 packet);
+  destination = take 16 (drop 24 packet);
+}
+
+abbrev pub decode : List ℕ → Option Header
+decode packet = cond (is_valid packet) (some (fields packet)) none
+
+abbrev pub before_addresses : Header → List ℕ
+before_addresses h = [
+  96 + h.traffic_class / 16, h.traffic_class % 16 * 16 + h.flow_label / 65536,
+  h.flow_label / 256 % 256, h.flow_label % 256,
+  h.payload_len / 256, h.payload_len % 256, h.next_header, h.hop_limit
+]
+
+abbrev pub encode : Header → List ℕ
+encode h = before_addresses h ++ (h.source ++ h.destination)
+
+-- What `encode` can write. The other fields fit their types.
+pub record Encodes (h : Header) : Type 0 where
+  pub flow_label_fits : h.flow_label < 1048576

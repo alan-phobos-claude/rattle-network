@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT
+
+//! The fixed IPv6 header of RFC 8200. Extension headers are left to the caller.
+
+ghost { use Rattle.wire.specs.Ipv6 as spec };
+
+/// A header's fields. Keep `tools/types.antt` the same.
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub traffic_class: u8,
+    /// Its 20 bits.
+    pub flow_label: u32,
+    /// What follows these 40 bytes, any extension headers included.
+    pub payload_len: u16,
+    /// The protocol of what follows, which can be an extension header.
+    pub next_header: u8,
+    pub hop_limit: u8,
+    pub source: [u8; 16],
+    pub destination: [u8; 16],
+}
+
+/// Reads the header at the start of `packet`, which may have padding after its payload.
+///
+/// It gives `None` for exactly the packets that the spec refuses: a wrong version or length.
+pub fn parse(packet: &[u8]) -> Option<Header>
+    ensures { result ≡ spec.decode packet.now }
+{
+    let (fixed, rest) = packet.split_first_chunk::<8>()?;
+    let (source, rest) = rest.split_first_chunk::<16>()?;
+    let (destination, payload) = rest.split_first_chunk::<16>()?;
+    let payload_len = u16::from_be_bytes([fixed[4], fixed[5]]);
+    if fixed[0] / 16 != 6 || payload.len() < payload_len as usize {
+        return None;
+    }
+    Some(Header {
+        traffic_class: fixed[0] % 16 * 16 + fixed[1] / 16,
+        flow_label: u32::from_be_bytes([0, fixed[1] % 16, fixed[2], fixed[3]]),
+        payload_len,
+        next_header: fixed[6],
+        hop_limit: fixed[7],
+        source: *source,
+        destination: *destination,
+    })
+}
+
+pub fn emit(header: &Header) -> [u8; 40]
+    requires { spec.Encodes header.now }
+    ensures { result ≡ spec.encode header.now }
+{
+    let [_, f1, f2, f3] = header.flow_label.to_be_bytes();
+    let [l0, l1] = header.payload_len.to_be_bytes();
+    let mut bytes = [0; 40];
+    bytes[..8].copy_from_slice(&[
+        96 + header.traffic_class / 16, header.traffic_class % 16 * 16 + f1, f2, f3, l0, l1,
+        header.next_header, header.hop_limit,
+    ]);
+    bytes[8..24].copy_from_slice(&header.source);
+    bytes[24..].copy_from_slice(&header.destination);
+    bytes
+}

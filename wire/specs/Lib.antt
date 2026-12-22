@@ -1,5 +1,6 @@
 pub mod Checksum
 pub mod Ipv4
+pub mod Ipv6
 pub mod Lemmas
 pub mod Pseudo
 pub mod Udp

@@ -1,0 +1,75 @@
+-- SPDX-License-Identifier: MIT
+
+-- A header that is written and read back is the same header.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wire.specs.Ipv6 use Encodes, decode, encode, fields, is_valid
+from Rattle.wire.types use ipv6-Header as Header
+from native.Bool use eqb, leb
+from native.List use drop, length, length-append, take, take-append_of_le, take_of_length-le
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The ranges of the fields' types, which the compiler knows of every `Header`.
+pub record InRange (h : Header) : Type 0 where
+  pub traffic_class : h.traffic_class < 256
+  pub payload_len : h.payload_len < 65536
+  pub source : length h.source ≡ 16
+  pub destination : length h.destination ≡ 16
+
+-- What is in front of an append.
+take-front : (a b : List ℕ) (n : ℕ) → length a ≡ n → take n (a ++ b) ≡ a
+take-front a b n is = take-append_of_le n a b (omega is) ∙ take_of_length-le a (omega is)
+
+drop-front : (a b : List ℕ) (n : ℕ) → length a ≡ n → drop n (a ++ b) ≡ b
+drop-front [] b n is = ap (λ k. drop k b) (sym is)
+drop-front (x ∷ a) b (suc n) is = drop-front a b n (omega is)
+drop-front (x ∷ a) b zero is = absurd (omega is)
+
+same_fields : (h : Header) (payload : List ℕ) → Encodes h → InRange h → fields (encode h ++ payload) ≡ h
+same_fields h payload e r = λ i. record {
+  traffic_class = first i;
+  flow_label = second i;
+  payload_len = third i;
+  next_header = h.next_header;
+  hop_limit = h.hop_limit;
+  source = source i;
+  destination = destination i;
+}
+  where
+    first : (96 + h.traffic_class / 16) % 16 * 16 + (h.traffic_class % 16 * 16 + h.flow_label / 65536) / 16 ≡ h.traffic_class
+    first = omega (e.flow_label_fits, r.traffic_class)
+    second : (h.traffic_class % 16 * 16 + h.flow_label / 65536) % 16 * 65536 + (h.flow_label / 256 % 256 * 256 + h.flow_label % 256)
+        ≡ h.flow_label
+    second = omega (e.flow_label_fits)
+    third : h.payload_len / 256 * 256 + h.payload_len % 256 ≡ h.payload_len
+    third = omega
+    source : take 16 ((h.source ++ h.destination) ++ payload) ≡ h.source
+    source = ap (take 16) (append_assoc h.source h.destination payload)
+        ∙ take-front h.source (h.destination ++ payload) 16 r.source
+    destination : take 16 (drop 16 ((h.source ++ h.destination) ++ payload)) ≡ h.destination
+    destination = ap (λ l. take 16 (drop 16 l)) (append_assoc h.source h.destination payload)
+        ∙ ap (take 16) (drop-front h.source (h.destination ++ payload) 16 r.source)
+        ∙ take-front h.destination payload 16 r.destination
+
+all_true : {a b c : Bool} → a ≡ true → b ≡ true → c ≡ true → (a && b && c) ≡ true
+all_true a b c = rw (a, b, c) refl
+
+pub encode-valid : (h : Header) (payload : List ℕ) → InRange h → h.payload_len ≤ length payload
+    → is_valid (encode h ++ payload) ≡ true
+encode-valid h payload r fits =
+    let is_length : length (encode h ++ payload) ≡ 40 + length payload =
+      omega (length-append (h.source ++ h.destination) payload, length-append h.source h.destination, r.source, r.destination) in
+    all_true
+      (let it : leb 40 (length (encode h ++ payload)) ≡ true = grind (is_length) in it)
+      (let it : eqb ((96 + h.traffic_class / 16) / 16) 6 ≡ true = grind (r.traffic_class) in it)
+      (let it : leb (40 + (h.payload_len / 256 * 256 + h.payload_len % 256)) (length (encode h ++ payload)) ≡ true =
+          grind (is_length, fits) in it)
+
+pub decode-encode : (h : Header) (payload : List ℕ) → Encodes h → InRange h → h.payload_len ≤ length payload
+    → decode (encode h ++ payload) ≡ some h
+decode-encode h payload e r fits =
+    ap (λ ok. cond ok (some (fields (encode h ++ payload))) none) (encode-valid h payload r fits)
+    ∙ ap some (same_fields h payload e r)

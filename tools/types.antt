@@ -31,3 +31,13 @@ pub record udp-Header : Type 0 where
   pub source_port : ℕ
   pub destination_port : ℕ
   pub len : ℕ
+
+-- ipv6.rt
+pub record ipv6-Header : Type 0 where
+  pub traffic_class : ℕ
+  pub flow_label : ℕ
+  pub payload_len : ℕ
+  pub next_header : ℕ
+  pub hop_limit : ℕ
+  pub source : List ℕ
+  pub destination : List ℕ
