@@ -2,8 +2,10 @@
 
 -- The internet checksum, as RFC 1071 defines it in section 1.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
-from std.List use List, [], ◌∷◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
 
 -- Ones' complement addition of 16-bit words: a carry out of the top comes back in at the bottom.
 abbrev pub ones_add : ℕ → ℕ → ℕ
@@ -14,6 +16,17 @@ abbrev pub ones_sum : List ℕ → ℕ
 ones_sum [] = 0
 ones_sum (high ∷ []) = high * 256
 ones_sum (high ∷ low ∷ rest) = ones_add (high * 256 + low) (ones_sum rest)
+
+-- Every element is a byte.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = Unit {0}
+Bytes (byte ∷ rest) = (byte < 256) × Bytes rest
+
+-- `result` is the sum of any two parts that have these sums, one after the other.
+abbrev pub Joins : (first first_len second result : ℕ) → Type 0
+Joins first first_len second result =
+    (front back : List ℕ) → Bytes front → Bytes back → length front ≡ first_len
+    → ones_sum front ≡ first → ones_sum back ≡ second → result ≡ ones_sum (front ++ back)
 
 -- What goes into a checksum field, whose own bytes are zero in `bytes`.
 abbrev pub checksum : List ℕ → ℕ

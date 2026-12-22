@@ -23,15 +23,17 @@ Packet formats, so far:
 
 About the code, for every input that meets its `requires`:
 
-- `sum` and `checksum` give RFC 1071's result, up to 2^32 bytes.
+- `sum` and `checksum` give RFC 1071's result, up to 2^32 bytes. `copy` copies exactly and gives the same sum, and
+  `join` makes the sum of two parts from their own, also where the first has an odd length.
 - Each `parse` gives what its spec decodes, and refuses exactly the packets that the spec refuses.
-- Each `emit` writes the header that its spec encodes, with its checksum. For UDP and TCP that covers the payload,
-  which is neither copied nor changed.
+- Each `emit` writes the header that its spec encodes, with its checksum. For UDP and TCP that covers the payload, of
+  which `emit` only needs the length and the sum. It is right for every payload that has these. TCP's writes into the
+  packet, and changes nothing behind the header.
 - None of them panics, overflows or reads out of bounds.
 
 This is as good as the specs are right, and rests on Rattle's [trusted base](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
 `compare/rattle` isn't proved, since foreign code calls it, and no theorem covers such a program.
-`compare/timing` is proved.
+`compare/timing` and `compare/sending` are proved.
 
 About the specs:
 
@@ -39,8 +41,9 @@ About the specs:
 - `ones_sum-swapped`: so does adding little-endian words and swapping the result's two bytes.
 - `word_sum-append`: a sum can be taken in pieces of even length.
 - `filled-verifies`: once a checksum is filled in, the receiver's test passes.
-- `ones_sum-append`: the checksum of a whole is the ones' complement sum of its pieces' checksums, if all but the last
-  piece have an even length. So a pseudo-header and a payload are summed apart.
+- `norm-both`: any part of a plain sum can be replaced by one that folds to the same. So `emit` adds up whole fields
+  and the payload's sum.
+- `joins-odd`: behind an odd length, a sum goes in with its two bytes swapped.
 - `decode-encode`, for each format: a header that is written and read back is the same header, whatever payload
   follows. For TCP that includes the options.
 
@@ -98,32 +101,49 @@ smoltcp's fuzzer, and times both on the same buffers through C's calling convent
 | 9000 bytes | 111 | 108 |
 | 65535 bytes | 994 | 961 |
 
-The headers, each the least of three runs, since other work on the machine makes a run up to twice as slow. The number is
+The headers, each the least of five runs, since other work on the machine makes a run up to twice as slow. The number is
 the payload's length. The checksums of UDP and TCP are included:
 
 | | ours | smoltcp |
 |---|---|---|
-| IPv4 parse | 20.0 | 15.8 |
-| IPv4 emit | 12.0 | 18.8 |
-| UDP/IPv4 parse, 0 | 14.8 | 12.6 |
-| UDP/IPv4 emit, 0 | 15.2 | 22.8 |
-| UDP/IPv4 parse, 1472 | 30.5 | 27.9 |
-| UDP/IPv4 emit, 1472 | 33.8 | 65.1 |
-| UDP/IPv6 parse, 1452 | 34.1 | 34.1 |
-| UDP/IPv6 emit, 1452 | 36.3 | 64.8 |
-| IPv6 parse | 14.6 | 11.9 |
-| IPv6 emit | 11.4 | 7.9 |
-| TCP parse, ACK | 28.0 | 32.2 |
-| TCP emit, ACK | 36.1 | 19.5 |
-| TCP parse, data | 45.7 | 47.8 |
-| TCP emit, data | 51.5 | 45.4 |
-| TCP parse, SYN | 39.5 | 76.2 |
-| TCP emit, SYN | 37.5 | 30.3 |
+| IPv4 parse | 19.8 | 15.8 |
+| IPv4 emit | 12.2 | 18.6 |
+| UDP/IPv4 parse, 0 | 13.8 | 12.4 |
+| UDP/IPv4 emit, 0 | 14.0 | 10.8 |
+| UDP/IPv4 parse, 1472 | 30.1 | 27.8 |
+| UDP/IPv4 emit, 1472 | 43.1 | 45.9 |
+| UDP/IPv6 parse, 1452 | 33.1 | 34.3 |
+| UDP/IPv6 emit, 1452 | 46.3 | 44.7 |
+| IPv6 parse | 14.4 | 11.5 |
+| IPv6 emit | 11.2 | 7.8 |
+| TCP parse, ACK | 26.3 | 30.6 |
+| TCP emit, ACK | 31.3 | 19.9 |
+| TCP parse, data | 43.4 | 45.4 |
+| TCP emit, data | 56.6 | 48.4 |
+| TCP parse, SYN | 38.4 | 74.3 |
+| TCP emit, SYN | 36.9 | 29.5 |
 
-smoltcp's UDP and TCP `emit` copy the payload into the packet too, and ours only sum it. For TCP, smoltcp's side is
-`TcpRepr`. Our TCP `emit` is the slow one: it builds the options in a buffer of their own.
+The UDP and TCP rows for `emit` include the copy of the payload into the packet. For TCP, smoltcp's side is `TcpRepr`.
+Our side also turns 26 C integers into a `Header`, so for writing packets see the next table.
 
 About 8.5 ns of each of our numbers is the switch from C into Rattle, by the time of an empty call. A Rattle program
 that uses the crate doesn't pay it. smoltcp's side has no such cost. Without it, the checksums are about as fast as
-each other: smoltcp has no SIMD of its own either, and the compiler vectorizes its loop. Don't compare the two tables,
+each other: smoltcp has no SIMD of its own either, and the compiler vectorizes its loop. Don't compare the tables,
 whose buffers aren't aligned alike.
+
+Writing a whole packet, which is the copy, the checksum and the header, inside a proved program and in a Rust program
+with smoltcp (`compare/sending` and `compare/src/bin/sending.rs`), over IPv4. Each is the least of six runs that took
+turns. Over IPv6 the picture is the same:
+
+| Payload | 0 | 64 | 536 | 1448 | 65483 |
+|---|---|---|---|---|---|
+| TCP, ours | 9.5 | 10.8 | 19.1 | 36.5 | 1706 |
+| TCP, smoltcp | 14.0 | 18.5 | 31.9 | 44.0 | 2026 |
+| TCP with timestamps, ours | 10.5 | 11.8 | 20.3 | 34.9 | 1415 |
+| TCP with timestamps, smoltcp | 18.8 | 21.1 | 31.4 | 43.2 | 2054 |
+| UDP, ours | 5.3 | 7.0 | 16.6 | 32.3 | 1708 |
+| UDP, smoltcp | 8.3 | 18.8 | 26.5 | 42.4 | 2003 |
+
+So sending is faster than smoltcp at every size: `copy` reads the payload once where smoltcp reads it twice, and `emit`
+adds up plain fields and folds once. `copy` uses vectors by hand, since the compiler makes none of a loop that also
+writes. A SYN with all its options takes 13.4 ns against 27.2.

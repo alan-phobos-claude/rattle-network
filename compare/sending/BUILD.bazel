@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "sending",
+    fallback = False,
+    o3 = True,
+    root = "src/main.rt",
+    whole_program = True,
+    deps = [
+        "//wire",
+        "@rattle//library/std",
+    ],
+)

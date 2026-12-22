@@ -2,7 +2,11 @@
 
 //! Times smoltcp's buffers as its TCP socket uses them. `compare/buffers` does the same with ours, in Rattle.
 //!
-//! Each step prints the best nanoseconds a segment.
+//! Each step prints the best nanoseconds a segment. `send` includes the checksum's sum of the text, which ours gives
+//! with the copy and smoltcp takes when it writes the header.
+
+#[path = "../smoltcp_checksum.rs"]
+mod smoltcp_checksum;
 
 use smoltcp::storage::{Assembler, RingBuffer};
 use std::{hint::black_box, time::Instant};
@@ -64,6 +68,7 @@ fn sent(ring: &mut RingBuffer<'static, u8>, text: &[u8], packet: &mut [u8]) {
         let text = black_box(text);
         let count = ring.enqueue_slice(text);
         black_box(ring.read_allocated(0, packet));
+        black_box(smoltcp_checksum::data(packet));
         black_box(&mut *packet);
         ring.dequeue_allocated(black_box(count));
     }

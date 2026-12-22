@@ -3,19 +3,20 @@
 -- A TCP header that is written and read back is the same header, options included.
 
 from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.wire.specs.Checksum use checksum, ones_add, ones_sum
-from Rattle.wire.specs.Lemmas.Checksum use Bytes, Bytes-append, filled-verifies
+from Rattle.wire.specs.Checksum use checksum, ones_sum
+pub from Rattle.wire.specs.Lemmas.Buffers use Written, and_then, assembled, nothing_written, pushed
+from Rattle.wire.specs.Lemmas.Checksum use
+    Bytes, Bytes-append, filled-verifies, norm, norm-add, norm-both, norm-same, ones_sum-norm, word_sum, word_sum-append
 from Rattle.wire.specs.Lemmas.Ipv6 use take-front
-from Rattle.wire.specs.Lemmas.Pseudo use InRange, bytes32-Bytes, ones_sum-append, pseudo_header-Bytes, pseudo_header-even, segment_sum-parts
+from Rattle.wire.specs.Lemmas.Pseudo use InRange, bytes32-Bytes, pseudo_header-Bytes, pseudo_header-even
 from Rattle.wire.specs.Pseudo use bytes32, pseudo_header, segment_sum
 from Rattle.wire.specs.Tcp use
     Encodes, after_checksum, after_kind, after_one, before_checksum, bit, decode, decode_options, encode,
-    encode_options, fields, flags, is_valid, mss_bytes, nothing, one, option_bytes, read_options, sack_bytes, sack_permitted_bytes,
-    timestamps_bytes, window_scale_bytes, words
+    encode_options, fields, flags, is_valid, mss_bytes, nothing, one, option_bytes, read_options, sack_bytes,
+    sack_permitted_bytes, timestamps_bytes, window_scale_bytes, words
 from Rattle.wire.types use pseudo-Addresses as Addresses, tcp-Header as Header, tcp-Options as Options
 from native.Bool use eqb, leb
-from Prim.Native.Nat use min
-from native.List use drop, drop-take, get_elem?, length, length-append, length-drop, length-take_of_le, take, take-take
+from native.List use drop, drop-take, get_elem?, length, length-append, length-drop, length-take, take
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
@@ -275,34 +276,39 @@ before-Bytes h r room =
     (omega r.acknowledgment, (omega, (omega, (omega,
     (omega room, (flags-bound h, (omega r.window, (omega, tt))))))))))))))))
 
-pub header-Bytes : (h : Header) → Fits h → h.header_len ≤ 60 → Bytes (before_checksum h ++ [ 0, 0, h.urgent / 256, h.urgent % 256 ])
-header-Bytes h r room =
-    let urgent : Bytes [ 0, 0, h.urgent / 256, h.urgent % 256 ] = (omega, (omega, (omega r.urgent, (omega, tt)))) in
-    Bytes-append (before_checksum h) [ 0, 0, h.urgent / 256, h.urgent % 256 ] (before-Bytes h r room) urgent
+-- What `emit` adds up. `front` and `options` fold to the sums of the pseudo-header and of the options.
+abbrev pub fixed_total : Header → (front : ℕ) → ℕ
+fixed_total h front =
+    front + h.source_port + h.destination_port + h.sequence + h.acknowledgment + (h.header_len / 4 * 16 * 256 + flags h)
+    + h.window + h.urgent
 
--- What `emit` adds up.
-pub emit-sum : (a : Addresses) (h : Header) (len : ℕ) (payload : List ℕ) → InRange a → Fits h → h.header_len ≤ 60 → len < 65536
-    → Bytes (option_bytes h.options) → Bytes payload
-    → ones_add (ones_add (ones_add (ones_sum (pseudo_header a 6 len))
-          (ones_sum (before_checksum h ++ [ 0, 0, h.urgent / 256, h.urgent % 256 ])))
-        (ones_sum (option_bytes h.options))) (ones_sum payload)
+pub emit-total : (a : Addresses) (h : Header) (len front options : ℕ) (payload : List ℕ)
+    → InRange a → Fits h → h.header_len ≤ 60 → len < 65536 → Bytes (option_bytes h.options) → Bytes payload
+    → norm front ≡ norm (word_sum (pseudo_header a 6 len))
+    → norm options ≡ norm (word_sum (option_bytes h.options))
+    → norm (fixed_total h front + options + ones_sum payload)
       ≡ ones_sum (pseudo_header a 6 len ++ (before_checksum h ++ (0 ∷ 0 ∷ (after_checksum h ++ payload))))
-emit-sum a h len payload range fits room short options b =
-    let pseudo = pseudo_header a 6 len in
-    let fixed = before_checksum h ++ [ 0, 0, h.urgent / 256, h.urgent % 256 ] in
-    let front : length (pseudo ++ fixed) % 2 ≡ 0 = omega (length-append pseudo fixed, pseudo_header-even a 6 len range) in
-    let even : length ((pseudo ++ fixed) ++ option_bytes h.options) % 2 ≡ 0 =
-      omega (length-append (pseudo ++ fixed) (option_bytes h.options), front, option_bytes-words h.options) in
-    let front_bytes : Bytes (pseudo ++ fixed) =
-      Bytes-append pseudo fixed (pseudo_header-Bytes a 6 len range omega short) (header-Bytes h fits room) in
-    ap (λ x. ones_add (ones_add x (ones_sum (option_bytes h.options))) (ones_sum payload))
-      (segment_sum-parts a 6 len fixed range omega short (header-Bytes h fits room))
-    ∙ ap (λ x. ones_add x (ones_sum payload)) (ones_sum-append (pseudo ++ fixed) (option_bytes h.options) front front_bytes options)
-    ∙ ones_sum-append ((pseudo ++ fixed) ++ option_bytes h.options) payload even
-        (Bytes-append (pseudo ++ fixed) (option_bytes h.options) front_bytes options) b
-    ∙ ap ones_sum
-        (append_assoc (pseudo ++ fixed) (option_bytes h.options) payload
-        ∙ append_assoc pseudo fixed (option_bytes h.options ++ payload))
+emit-total a h len front options payload range fits room short o b is_front is_options =
+    let pseudo : List ℕ = pseudo_header a 6 len in
+    let written : List ℕ = option_bytes h.options in
+    let segment : List ℕ = before_checksum h ++ (0 ∷ 0 ∷ (after_checksum h ++ payload)) in
+    let fields : ℕ = fixed_total h 0 in
+    let highs : ℕ = h.sequence / 65536 + h.acknowledgment / 65536 in
+    let bytes : Bytes segment =
+      Bytes-append (before_checksum h) (0 ∷ 0 ∷ (after_checksum h ++ payload)) (before-Bytes h fits room)
+        (omega, (omega, (omega fits.urgent, (omega, Bytes-append written payload o b)))) in
+    ap (λ x. norm (fixed_total h front + options + x)) (ones_sum-norm payload b)
+    ∙ norm-add (fixed_total h front + options) (word_sum payload)
+    ∙ ap norm (let e : fixed_total h front + options + word_sum payload ≡ front + (options + (fields + word_sum payload)) = omega in e)
+    ∙ norm-both front (options + (fields + word_sum payload)) (word_sum pseudo) (word_sum written + (fields + word_sum payload)) is_front
+        (norm-both options (fields + word_sum payload) (word_sum written) (fields + word_sum payload) is_options refl)
+    ∙ ap norm (let e : word_sum pseudo + (word_sum written + (fields + word_sum payload))
+        ≡ word_sum pseudo + word_sum segment + 65535 * highs =
+          omega (word_sum-append written payload (omega (option_bytes-words h.options)), flags-bound h) in e)
+    ∙ norm-same (word_sum pseudo + word_sum segment) highs (λ none. omega (none, flags-bound h))
+    ∙ ap norm (sym (word_sum-append pseudo segment (pseudo_header-even a 6 len range)))
+    ∙ sym (ones_sum-norm (pseudo ++ segment)
+        (Bytes-append pseudo segment (pseudo_header-Bytes a 6 len range omega short) bytes))
 
 -- What a writer has to give for its header to come back.
 pub record Comes_back (h : Header) (o : Options) : Type 0 where
@@ -315,7 +321,7 @@ pub all_true : {a b c d e : Bool} → a ≡ true → b ≡ true → c ≡ true �
 all_true a b c d e = rw (a, b, c, d, e) refl
 
 pub decode-encode : (a : Addresses) (h : Header) (o : Options) (payload : List ℕ)
-    → InRange a → Encodes h payload → Comes_back h o → Bytes payload
+    → InRange a → Encodes h (length payload) → Comes_back h o → Bytes payload
     → decode a (encode a h payload ++ payload) ≡ some h
 decode-encode a h o payload range e back b =
     ap (λ ok. cond ok (some (fields whole)) none) valid ∙ ap some same
@@ -397,21 +403,22 @@ decode-encode a h o payload range e back b =
       options = option_back i;
     }
 
--- ---- Writing options into a buffer
+-- ---- Writing options into a packet
 
--- `part` is written at `at`, and `end` is where it ends. What is behind that doesn't matter.
-pub record Written (old new : List ℕ) (at end : ℕ) (part : List ℕ) : Type 0 where
-  pub end_is : end ≡ at + length part
-  pub holds : take end new ≡ take at old ++ part
+-- No other option is there, so these are all.
+pub only_timestamps : (o : Options) → o.mss ≡ none → o.window_scale ≡ none → o.sack_permitted ≡ false → o.sack_blocks ≡ 0
+    → encode_options o ≡ timestamps_bytes o.timestamps
+only_timestamps o mss scale permitted blocks =
+    (λ i. mss_bytes (mss i) ++ (window_scale_bytes (scale i) ++ (sack_permitted_bytes (permitted i)
+      ++ (timestamps_bytes o.timestamps ++ sack_bytes (blocks i) o.sack_edges))))
+    ∙ append-nil (timestamps_bytes o.timestamps)
 
-pub nothing_written : (bytes : List ℕ) (at : ℕ) → Written bytes bytes at at []
-nothing_written bytes at = record { end_is = omega; holds = sym (append-nil (take at bytes)) }
 
-pub and_then : (a b c : List ℕ) (i j k : ℕ) (p q : List ℕ) → Written a b i j p → Written b c j k q → Written a c i k (p ++ q)
-and_then a b c i j k p q one two = record {
-  end_is = omega (one.end_is, two.end_is, length-append p q);
-  holds = two.holds ∙ ap (λ l. l ++ q) one.holds ∙ append_assoc (take i a) p q;
-}
+-- `part` is written at the start, and `total` folds to its sum.
+pub record WritesOptions (old new : List ℕ) (part : List ℕ) (total : ℕ) : Type 0 where
+  pub written : Written old new 0 (length part) part
+  pub sum : norm total ≡ norm (word_sum part)
+  pub small : total ≤ 17179869184
 
 pub words-next : (edges : List ℕ) (i x : ℕ) → get_elem? edges i ≡ some x
     → words (take (suc i) edges) ≡ words (take i edges) ++ bytes32 x
@@ -421,25 +428,14 @@ words-next (edge ∷ rest) zero x is =
 words-next (edge ∷ rest) (suc i) x is =
     ap (λ l. bytes32 edge ++ l) (words-next rest i x is) ∙ sym (append_assoc (bytes32 edge) (words (take i rest)) (bytes32 x))
 
-take-past : (a b : List ℕ) (n m : ℕ) → m ≡ length a + n → take m (a ++ b) ≡ a ++ take n b
-take-past [] b n m is = ap (λ k. take k b) (omega is)
-take-past (x ∷ a) b n zero is = absurd (omega is)
-take-past (x ∷ a) b n (suc m) is = ap (λ l. x ∷ l) (take-past a b n m (omega is))
-
--- One slice of the buffer is overwritten.
-pub pushed : (old new x : List ℕ) (at : ℕ) → length old ≡ 40 → at + 4 ≤ 40 → length x ≡ 4
-    → new ≡ (take at (take (at + 4) old) ++ x) ++ drop (at + 4) old → Written old new at (at + 4) x
-pushed old new x at whole room four is = record {
-  end_is = omega four;
-  holds =
-    ap (take (at + 4)) (is ∙ ap (λ l. (l ++ x) ++ drop (at + 4) old) front)
-    ∙ take-front (take at old ++ x) (drop (at + 4) old) (at + 4)
-        (omega (length-append (take at old) x, length-take_of_le at old (omega (whole, room)), four));
-}
-  where
-    front : take at (take (at + 4) old) ≡ take at old
-    front =
-        let least : min at (at + 4) ≡ at = omega in take-take at (at + 4) old ∙ ap (λ k. take k old) least
+-- The next edge has room, as all of them have.
+pub sack-room : (blocks at i end size : ℕ) (edges : List ℕ) → ¬ (blocks ≡ 0) → blocks ≤ 4 → length edges ≡ 8 → i < 2 * blocks
+    → at + length (sack_bytes blocks edges) ≤ size → end ≡ at + length ([ 1, 1, 5, 2 + 8 * blocks ] ++ words (take i edges))
+    → end + 4 ≤ size
+sack-room zero _ _ _ _ _ some_blocks _ _ _ _ _ = absurd (some_blocks refl)
+sack-room (suc more) at i end size edges _ few is low room is_end =
+    omega (few, low, room, is_end, words-length (take (2 + 2 * more) edges), words-length (take i edges), is,
+      length-take (2 + 2 * more) edges, length-take i edges)
 
 -- One more edge.
 pub next_edge : (a b c : List ℕ) (at i j : ℕ) (start edges : List ℕ) (k x : ℕ) → get_elem? edges k ≡ some x
@@ -450,12 +446,5 @@ next_edge a b c at i j start edges k x is one two =
       and_then a b c at i j (start ++ words (take k edges)) (bytes32 x) one two in
     let same : (start ++ words (take k edges)) ++ bytes32 x ≡ start ++ words (take (suc k) edges) =
       append_assoc start (words (take k edges)) (bytes32 x) ∙ ap (λ l. start ++ l) (sym (words-next edges k x is)) in
-    record { end_is = whole.end_is ∙ ap (λ l. at + length l) same; holds = whole.holds ∙ ap (λ l. take at a ++ l) same }
-
--- The fixed header and the options, one after the other.
-pub assembled : (x zeros options part one two : List ℕ) (n len : ℕ) → length x ≡ 20
-    → one ≡ x ++ zeros → two ≡ take 20 one ++ options → len ≡ 20 + n → take n options ≡ part
-    → take len two ≡ x ++ part
-assembled x zeros options part one two n len is_x is_one is_two is_len is_part =
-    ap (take len) (is_two ∙ ap (λ l. take 20 l ++ options) is_one ∙ ap (λ l. l ++ options) (take-front x zeros 20 is_x))
-    ∙ take-past x options n len (omega (is_len, is_x)) ∙ ap (λ l. x ++ l) is_part
+    record { end_is = whole.end_is ∙ ap (λ l. at + length l) same; holds = whole.holds ∙ ap (λ l. take at a ++ l) same;
+      behind = whole.behind }

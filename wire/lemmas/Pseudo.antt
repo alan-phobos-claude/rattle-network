@@ -2,27 +2,15 @@
 
 -- The sum of a pseudo-header and a segment, from the sums of its pieces.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
-from Rattle.wire.specs.Checksum use ones_add, ones_sum
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.wire.specs.Checksum use ones_sum
 from Rattle.wire.specs.Lemmas.Checksum use
-    Bytes, Bytes-append, norm, norm-add, norm-bound, ones_add-norm, ones_sum-norm, word_sum, word_sum-append
+    Bytes, Bytes-append, norm, norm-add, norm-both, norm-same, ones_sum-norm, word_sum, word_sum-append
 from Rattle.wire.specs.Pseudo use bytes32, pseudo_header
 from Rattle.wire.types use V4, V6, pseudo-Addresses as Addresses
 from native.List use length, length-append
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
-
-pub ones_sum-append : (front back : List ℕ) → length front % 2 ≡ 0 → Bytes front → Bytes back
-    → ones_add (ones_sum front) (ones_sum back) ≡ ones_sum (front ++ back)
-ones_sum-append front back even f b =
-    let x : ℕ = word_sum front in
-    let y : ℕ = word_sum back in
-    ap₂ ones_add (ones_sum-norm front f) (ones_sum-norm back b)
-    ∙ ones_add-norm (norm x) y (norm-bound x)
-    ∙ ap norm (let e : norm x + y ≡ y + norm x = omega in e)
-    ∙ norm-add y x
-    ∙ ap norm (let e : y + x ≡ word_sum (front ++ back) = omega (word_sum-append front back even) in e)
-    ∙ sym (ones_sum-norm (front ++ back) (Bytes-append front back f b))
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- What the compiler knows of every `Addresses`.
 abbrev pub InRange : Addresses → Type 0
@@ -52,33 +40,34 @@ pseudo_header-even (V6 s d) protocol len r =
         length-append d [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ], r.0, r.1) in
     ap (λ n. n % 2) all
 
--- The V6 pseudo-header from its three pieces.
-pub pseudo_sum-v6 : (s d : List ℕ) (protocol len h l : ℕ) → InRange (V6 s d) → protocol < 256 → len < 65536
-    → h ≡ len / 256 → l ≡ len % 256
-    → ones_add (ones_sum s) (ones_add (ones_sum d) (ones_sum [ 0, 0, h, l, 0, 0, 0, protocol ]))
-      ≡ ones_sum (pseudo_header (V6 s d) protocol len)
-pseudo_sum-v6 s d protocol len h l r p n is_h is_l =
-    let last : Bytes [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ] =
-      (omega, (omega, (omega, (omega, (omega, (omega, (omega, (p, tt)))))))) in
-    (λ i. ones_add (ones_sum s) (ones_add (ones_sum d) (ones_sum [ 0, 0, is_h i, is_l i, 0, 0, 0, protocol ])))
-    ∙ ap (ones_add (ones_sum s)) (ones_sum-append d [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ] (ap (λ k. k % 2) r.1) r.3 last)
-    ∙ ones_sum-append s (d ++ [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ]) (ap (λ k. k % 2) r.0) r.2
-        (Bytes-append d [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ] r.3 last)
+-- What `pseudo_total` adds up.
+pub pseudo-words-v4 : (s d protocol len : ℕ)
+    → norm (s + d + protocol + len) ≡ norm (word_sum (pseudo_header (V4 s d) protocol len))
+pseudo-words-v4 s d protocol len =
+    let words : List ℕ = pseudo_header (V4 s d) protocol len in
+    let highs : ℕ = s / 65536 + d / 65536 in
+    ap norm (let e : s + d + protocol + len ≡ word_sum words + 65535 * highs = omega in e)
+    ∙ norm-same (word_sum words) highs (λ none. omega none)
 
-pub segment_sum-parts : (a : Addresses) (protocol len : ℕ) (segment : List ℕ)
+pub pseudo-words-v6 : (s d : List ℕ) (protocol len m n : ℕ) → length s ≡ 16 → length d ≡ 16
+    → norm m ≡ norm (word_sum s) → norm n ≡ norm (word_sum d)
+    → norm (m + n + protocol + len) ≡ norm (word_sum (pseudo_header (V6 s d) protocol len))
+pseudo-words-v6 s d protocol len m n is_s is_d p q =
+    let last : List ℕ = [ 0, 0, len / 256, len % 256, 0, 0, 0, protocol ] in
+    ap norm (let e : m + n + protocol + len ≡ m + n + (protocol + len) = omega in e)
+    ∙ norm-both (m + n) (protocol + len) (word_sum s + word_sum d) (protocol + len)
+        (norm-both m n (word_sum s) (word_sum d) p q) refl
+    ∙ ap norm (let e : word_sum s + word_sum d + (protocol + len) ≡ word_sum (s ++ (d ++ last)) =
+        omega (word_sum-append s (d ++ last) (ap (λ k. k % 2) is_s), word_sum-append d last (ap (λ k. k % 2) is_d)) in e)
+
+-- What `segment_sum` adds up.
+pub segment-total : (a : Addresses) (protocol len total : ℕ) (segment : List ℕ)
     → InRange a → protocol < 256 → len < 65536 → Bytes segment
-    → ones_add (ones_sum (pseudo_header a protocol len)) (ones_sum segment) ≡ ones_sum (pseudo_header a protocol len ++ segment)
-segment_sum-parts a protocol len segment r p n b =
-    ones_sum-append (pseudo_header a protocol len) segment (pseudo_header-even a protocol len r)
-      (pseudo_header-Bytes a protocol len r p n) b
-
--- The header has the checksum's two bytes as zeros, and the payload follows.
-pub three-parts : (a : Addresses) (protocol len : ℕ) (header payload : List ℕ)
-    → InRange a → protocol < 256 → len < 65536 → length header % 2 ≡ 0 → Bytes header → Bytes payload
-    → ones_add (ones_add (ones_sum (pseudo_header a protocol len)) (ones_sum header)) (ones_sum payload)
-      ≡ ones_sum (pseudo_header a protocol len ++ header ++ payload)
-three-parts a protocol len header payload r p n even h b =
-    ap (λ x. ones_add x (ones_sum payload)) (segment_sum-parts a protocol len header r p n h)
-    ∙ ones_sum-append (pseudo_header a protocol len ++ header) payload
-        (omega (length-append (pseudo_header a protocol len) header, pseudo_header-even a protocol len r, even))
-        (Bytes-append (pseudo_header a protocol len) header (pseudo_header-Bytes a protocol len r p n) h) b
+    → norm total ≡ norm (word_sum (pseudo_header a protocol len))
+    → norm (total + ones_sum segment) ≡ ones_sum (pseudo_header a protocol len ++ segment)
+segment-total a protocol len total segment r p n b is =
+    let pseudo : List ℕ = pseudo_header a protocol len in
+    ap (λ x. norm (total + x)) (ones_sum-norm segment b) ∙ norm-add total (word_sum segment)
+    ∙ norm-both total (word_sum segment) (word_sum pseudo) (word_sum segment) is refl
+    ∙ ap norm (sym (word_sum-append pseudo segment (pseudo_header-even a protocol len r)))
+    ∙ sym (ones_sum-norm (pseudo ++ segment) (Bytes-append pseudo segment (pseudo_header-Bytes a protocol len r p n) b))

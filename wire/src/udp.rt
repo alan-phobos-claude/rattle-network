@@ -2,8 +2,8 @@
 
 //! The UDP header of RFC 768.
 
-use crate::pseudo::{Addresses, add, pseudo_sum, segment_sum};
-use crate::checksum::sum;
+use crate::checksum::fold;
+use crate::pseudo::{Addresses, pseudo_total, segment_sum};
 
 ghost { use Rattle.wire.specs.Udp as spec };
 
@@ -45,16 +45,17 @@ pub fn parse(addresses: &Addresses, datagram: &[u8]) -> Option<Header>
     })
 }
 
-/// Writes the header that goes before `payload`, with the checksum of both.
-pub fn emit(addresses: &Addresses, header: &Header, payload: &[u8]) -> [u8; 8]
-    requires { spec.Encodes header.now payload.now }
-    ensures { result ≡ spec.encode addresses.now header.now payload.now }
+/// The header that goes before a payload, with the checksum of both. `payload_sum` is that of `checksum::copy`.
+#[inline]
+pub fn emit(addresses: &Addresses, header: &Header, payload_sum: u16) -> [u8; 8]
+    ensures { spec.Writes addresses.now header.now payload_sum result }
 {
     let [s0, s1] = header.source_port.to_be_bytes();
     let [d0, d1] = header.destination_port.to_be_bytes();
     let [l0, l1] = header.len.to_be_bytes();
-    let front = add(pseudo_sum(addresses, 17, header.len), sum(&[s0, s1, d0, d1, l0, l1, 0, 0]));
-    let computed = 65535 - add(front, sum(payload));
+    let total = pseudo_total(addresses, 17, header.len) + header.source_port as u64 + header.destination_port as u64
+        + header.len as u64 + payload_sum as u64;
+    let computed = 65535 - fold(total);
     let sent = if computed == 0 { 65535 } else { computed };
     let [c0, c1] = sent.to_be_bytes();
     [s0, s1, d0, d1, l0, l1, c0, c1]

@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MIT
+
+//! Times how segments and datagrams are written, inside a program with a verdict. `compare/src/bin/sending.rs` does
+//! the same with smoltcp.
+//!
+//! Each step copies the payload into a packet, and writes the header with the checksum of both. It prints the best
+//! nanoseconds a packet.
+
+use std::hint::black_box;
+use std::time::Instant;
+use wire::checksum;
+use wire::pseudo::Addresses;
+use wire::tcp::{self, Header, NO_OPTIONS, Options};
+use wire::udp;
+
+ghost { use Rattle.wire.specs.Tcp as tcp_spec };
+
+/// 0 is a segment without options, 1 is one with timestamps, and 2 is a SYN with all that a SYN has.
+#[unconfined]
+fn header(kind: u8) -> Header
+    ensures { (len : ℕ) → len ≤ 65483 → tcp_spec.Encodes result len }
+{
+    let times = Some((black_box(123456), black_box(654321)));
+    let (header_len, options) = if kind == 0 {
+        (20, NO_OPTIONS)
+    } else if kind == 1 {
+        (32, Options { timestamps: times, ..NO_OPTIONS })
+    } else {
+        let (mss, scale) = (Some(black_box(1460)), Some(black_box(7)));
+        (44, Options { mss, window_scale: scale, sack_permitted: true, timestamps: times, ..NO_OPTIONS })
+    };
+    Header {
+        source_port: black_box(1234),
+        destination_port: black_box(80),
+        sequence: black_box(7_000_000),
+        acknowledgment: black_box(8_000_000),
+        header_len,
+        cwr: false,
+        ece: false,
+        urg: false,
+        ack: kind != 2,
+        psh: false,
+        rst: false,
+        syn: kind == 2,
+        fin: false,
+        window: black_box(64240),
+        urgent: 0,
+        options: Some(options),
+    }
+}
+
+/// It isn't inlined, so that the compiler can't use what it knows of the header.
+#[inline(never)]
+fn segment(packet: &mut [u8], addresses: &Addresses, header: &Header, payload: &[u8])
+    requires encodes { tcp_spec.Encodes header.now (length payload.now) }
+    requires room { length packet.old ≡ header.now.header_len + length payload.now }
+{
+    let sum = checksum::copy(&mut packet[header.header_len as usize..], payload);
+    tcp::emit(packet, addresses, header, payload.len(), sum);
+}
+
+#[inline(never)]
+fn datagram(packet: &mut [u8], addresses: &Addresses, source_port: u16, destination_port: u16, payload: &[u8])
+    requires { (length packet.old ≡ 8 + length payload.now) × (length packet.old ≤ 65535) }
+{
+    let len = packet.len() as u16;
+    let sum = checksum::copy(&mut packet[8..], payload);
+    packet[..8].copy_from_slice(&udp::emit(addresses, &udp::Header { source_port, destination_port, len }, sum));
+}
+
+#[unconfined]
+fn report(name: &str, version: u8, len: usize, calls: u64, best: u64)
+    requires { ¬ (calls ≡ 0) }
+{
+    // Saturating, so that there is no overflow to rule out.
+    let tenths = best.saturating_mul(10) / calls;
+    println!("{} IPv{} {} {}.{}", name, version, len, tenths / 10, tenths % 10);
+}
+
+#[unconfined]
+fn time_tcp(name: &str, version: u8, kind: u8, addresses: &Addresses, payload: &[u8], packet: &mut [u8])
+    requires { length payload.now ≤ 65483 }
+{
+    let header = header(kind);
+    let size = header.header_len as usize + payload.len();
+    let calls = 1_000_000 / (payload.len() as u64 + 100) + 10;
+    let mut best: u64 = 1 << 60;
+    for _ in 0..200 {
+        let start = Instant::now();
+        for _ in 0..calls {
+            if let Some(packet) = black_box(&mut *packet).get_mut(..size) {
+                segment(packet, addresses, &header, payload);
+            }
+        }
+        best = best.min((start.elapsed().as_nanos() % (1 << 62)) as u64);
+    }
+    report(name, version, payload.len(), calls, best);
+}
+
+#[unconfined]
+fn time_udp(version: u8, addresses: &Addresses, payload: &[u8], packet: &mut [u8])
+    requires { length payload.now ≤ 65483 }
+{
+    let (source, destination) = (black_box(1234), black_box(53));
+    let size = 8 + payload.len();
+    let calls = 1_000_000 / (payload.len() as u64 + 100) + 10;
+    let mut best: u64 = 1 << 60;
+    for _ in 0..200 {
+        let start = Instant::now();
+        for _ in 0..calls {
+            if let Some(packet) = black_box(&mut *packet).get_mut(..size) {
+                datagram(packet, addresses, source, destination, payload);
+            }
+        }
+        best = best.min((start.elapsed().as_nanos() % (1 << 62)) as u64);
+    }
+    report("udp", version, payload.len(), calls, best);
+}
+
+#[unconfined]
+fn main() {
+    let bytes: Vec<u8> = vec![165; 65483];
+    let mut packet: Vec<u8> = vec![0; 65535];
+    for version in [4u8, 6] {
+        let addresses = if version == 4 {
+            Addresses::V4(black_box(167772161), black_box(167772162))
+        } else {
+            Addresses::V6(black_box([7; 16]), black_box([9; 16]))
+        };
+        time_tcp("syn", version, 2, &addresses, &[], &mut packet);
+        for len in [0usize, 64, 536, 1448, 65483] {
+            if let Some(payload) = bytes.get(..len) {
+                time_tcp("tcp", version, 0, &addresses, payload, &mut packet);
+                time_tcp("tcp-timestamps", version, 1, &addresses, payload, &mut packet);
+                time_udp(version, &addresses, payload, &mut packet);
+            }
+        }
+    }
+}

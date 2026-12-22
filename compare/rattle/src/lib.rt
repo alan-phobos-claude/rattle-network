@@ -8,7 +8,7 @@ mod tcp;
 mod timer;
 mod transport;
 
-use core::slice::from_raw_parts;
+use core::slice::{from_raw_parts, from_raw_parts_mut};
 use wire::checksum;
 use wire::ipv4::{self, Header};
 
@@ -21,6 +21,25 @@ pub unsafe extern "C" fn rattle_nothing(_start: *const u8, _len: usize) -> u16 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rattle_sum(start: *const u8, len: usize) -> u16 {
     checksum::sum(unsafe { from_raw_parts(start, len) })
+}
+
+/// Copies `len` bytes to `out`, and gives their sum.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_copy(out: *mut u8, start: *const u8, len: usize) -> u16 {
+    unsafe { checksum::copy(from_raw_parts_mut(out, len), from_raw_parts(start, len)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_join(first: u16, first_len: usize, second: u16) -> u16 {
+    checksum::join(first, first_len, second)
+}
+
+/// Copies a payload in two parts, which meet at `split`, and gives the sum of both.
+pub fn copy_parts(out: &mut [u8], payload: &[u8], split: usize) -> u16 {
+    let (first, second) = payload.split_at(split);
+    let (front, back) = out.split_at_mut(split);
+    let sum = checksum::copy(front, first);
+    if second.len() == 0 { sum } else { checksum::join(sum, split, checksum::copy(back, second)) }
 }
 
 /// Writes the header's fields in their order.

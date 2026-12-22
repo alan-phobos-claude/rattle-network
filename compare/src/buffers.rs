@@ -4,7 +4,7 @@
 //!
 //! The scenarios and their numbers are from the tests in smoltcp's `src/storage/{assembler,ring_buffer}.rs` (0BSD).
 
-use crate::{Random, rattle_function};
+use crate::{Random, by_definition, rattle_function};
 use smoltcp::storage::{Assembler, RingBuffer};
 use std::ffi::c_void;
 use std::mem::transmute_copy;
@@ -30,7 +30,7 @@ struct Functions {
     readable: unsafe extern "C" fn(*const Memory, *const u8, usize, *mut u8) -> usize,
     send_new: unsafe extern "C" fn(*mut Memory, u32),
     write: unsafe extern "C" fn(*mut Memory, *mut u8, usize, *const u8, usize) -> usize,
-    segment: unsafe extern "C" fn(*const Memory, *const u8, usize, u32, *mut u8, usize, bool),
+    segment: unsafe extern "C" fn(*const Memory, *const u8, usize, u32, *mut u8, usize, bool) -> u16,
     advance: unsafe extern "C" fn(*mut Memory, u32),
     acknowledge: unsafe extern "C" fn(*mut Memory, usize, u32) -> u32,
     send_state: unsafe extern "C" fn(*const Memory, *mut [u32; 3]),
@@ -114,7 +114,8 @@ impl Send {
         assert!(offset + len <= self.state()[1] as usize);
         let mut out = vec![0; len];
         let (ring, size) = (self.ring.as_ptr(), self.ring.len());
-        unsafe { (self.f.segment)(&self.state, ring, size, offset as u32, out.as_mut_ptr(), len, copies) };
+        let sum = unsafe { (self.f.segment)(&self.state, ring, size, offset as u32, out.as_mut_ptr(), len, copies) };
+        assert_eq!(sum, by_definition(&out));
         out
     }
     fn advance(&mut self, count: usize) {

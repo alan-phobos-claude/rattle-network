@@ -17,7 +17,7 @@
 --   SACK-permitted) elsewhere, and to cap a window scale at 14 (RFC 7323, 2.3).
 
 from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
-from Rattle.wire.specs.Checksum use checksum
+from Rattle.wire.specs.Checksum use Bytes, checksum, ones_sum
 from Rattle.wire.specs.Ipv4 use u8_at, u16_at, u32_at
 from Rattle.wire.specs.Pseudo use bytes32, pseudo_header, segment_sum
 from Rattle.wire.types use pseudo-Addresses as Addresses, tcp-Header as Header, tcp-Options as Options
@@ -188,9 +188,16 @@ encode addresses h payload =
     before_checksum h
     ++ (header_checksum addresses h payload / 256 ∷ header_checksum addresses h payload % 256 ∷ after_checksum h)
 
--- What `encode` can write. The other fields fit their types.
-pub record Encodes (h : Header) (payload : List ℕ) : Type 0 where
+-- What `encode` can write before a payload of `payload_len` bytes. The other fields fit their types.
+pub record Encodes (h : Header) (payload_len : ℕ) : Type 0 where
   pub whole : h.header_len ≡ 20 + length (option_bytes h.options)
   pub room : h.header_len ≤ 60
-  pub fits : h.header_len + length payload ≤ 65535
+  pub fits : h.header_len + payload_len ≤ 65535
   pub blocks : (o : Options) → h.options ≡ some o → o.sack_blocks ≤ 4
+
+-- What `emit` does to a packet, though it sees only the payload's length and sum: it writes the header for any payload
+-- that has them, and leaves what is behind the header.
+pub record Writes (addresses : Addresses) (h : Header) (payload_len payload_sum : ℕ) (old new : List ℕ) : Type 0 where
+  pub header : (payload : List ℕ) → Bytes payload → length payload ≡ payload_len → ones_sum payload ≡ payload_sum
+      → take h.header_len new ≡ encode addresses h payload
+  pub rest : drop h.header_len new ≡ drop h.header_len old

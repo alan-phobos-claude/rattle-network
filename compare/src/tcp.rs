@@ -31,7 +31,7 @@ const TIME: usize = 23;
 /// the options. MSS, window scale and timestamps have a field that says whether they are there.
 type Fields = [u32; 26];
 type Parse = unsafe extern "C" fn(bool, *const Pair, *const u8, usize, *mut Fields) -> bool;
-type Emit = unsafe extern "C" fn(bool, *const Pair, *const Fields, *const u8, usize, *mut [u8; 60]);
+type Emit = unsafe extern "C" fn(bool, *const Pair, *const Fields, *const u8, usize, usize, *mut u8, usize);
 
 struct Rattle {
     parse: Parse,
@@ -51,12 +51,13 @@ impl Rattle {
         let mut fields = [0; 26];
         unsafe { (self.parse)(is_v6, pair, segment.as_ptr(), segment.len(), &mut fields) }.then_some(fields)
     }
-    fn emit(&self, is_v6: bool, pair: &Pair, fields: &Fields, payload: &[u8]) -> [u8; 60] {
+    /// Copies the payload in two parts, which meet at `split`.
+    fn emit(&self, is_v6: bool, pair: &Pair, fields: &Fields, payload: &[u8], split: usize, packet: &mut [u8]) {
         assert_eq!(fields[LEN] as usize, 20 + options_len(fields));
         assert!(fields[LEN] <= 60 && fields[BLOCKS] <= 4);
-        let mut header = [0; 60];
-        unsafe { (self.emit)(is_v6, pair, fields, payload.as_ptr(), payload.len(), &mut header) };
-        header
+        assert!(split <= payload.len() && fields[LEN] as usize + payload.len() <= packet.len());
+        let (start, len) = (payload.as_ptr(), payload.len());
+        unsafe { (self.emit)(is_v6, pair, fields, start, len, split, packet.as_mut_ptr(), packet.len()) };
     }
 }
 
@@ -183,8 +184,13 @@ fn same(ours: &Rattle, is_v6: bool, pair: &Pair, segment: &[u8], counts: &mut Co
         return;
     }
     f[LEN] = 20 + options_len(&f) as u32;
-    let header = ours.emit(is_v6, pair, &f, payload);
-    let written = [&header[..f[LEN] as usize], payload].concat();
+    // What is behind the segment stays.
+    let len = f[LEN] as usize + payload.len();
+    let mut written = vec![0xee; len + 9];
+    ours.emit(is_v6, pair, &f, payload, counts.written as usize % (payload.len() + 1), &mut written);
+    assert_eq!(written[len..], [0xee; 9]);
+    written.truncate(len);
+    assert_eq!(written[f[LEN] as usize..], *payload);
     f[OPTIONS] = 1;
     assert_eq!(ours.parse(is_v6, pair, &written), Some(f), "{written:x?}");
     assert_eq!(smoltcp_parse(is_v6, pair, &written), Some(as_smoltcp(f)), "{written:x?}");
@@ -274,9 +280,10 @@ pub fn bench() {
             window_scale: (syn == 1).then_some(7), max_seg_size: (syn == 1).then_some(1460), sack_permitted: syn == 1,
             sack_ranges: [None; 3], timestamp: Some(TcpTimestampRepr::new(123456, 654321)), payload: &payload,
         };
-        let header = ours.emit(false, &pair, &f, &payload);
-        let segment = [&header[..f[LEN] as usize], &payload].concat();
-        let mut buffer = vec![0; repr.buffer_len()];
+        let mut segment = vec![0; f[LEN] as usize + len];
+        ours.emit(false, &pair, &f, &payload, len, &mut segment);
+        // Ours has longer options.
+        let (room, mut buffer) = (repr.buffer_len(), segment.clone());
         println!("{:24} {:8.1} {:8.1}", format!("TCP parse, {name}"),
             time(50_000, || { black_box(black_box(&ours).parse(false, black_box(&pair), black_box(&segment))); }),
             time(50_000, || {
@@ -284,9 +291,11 @@ pub fn bench() {
                 let _ = black_box(TcpRepr::parse(&packet, black_box(&source), black_box(&destination), &caps));
             }));
         println!("{:24} {:8.1} {:8.1}", format!("TCP emit, {name}"),
-            time(50_000, || { black_box(black_box(&ours).emit(false, black_box(&pair), black_box(&f), black_box(&payload))); }),
             time(50_000, || {
-                let mut packet = TcpPacket::new_unchecked(black_box(&mut buffer[..]));
+                black_box(&ours).emit(false, black_box(&pair), black_box(&f), black_box(&payload), len, black_box(&mut buffer));
+            }),
+            time(50_000, || {
+                let mut packet = TcpPacket::new_unchecked(black_box(&mut buffer[..room]));
                 black_box(&repr).emit(&mut packet, black_box(&source), black_box(&destination), &caps);
             }));
     }

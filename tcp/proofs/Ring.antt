@@ -3,14 +3,18 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Ring ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
-from Rattle.tcp.crate.needs use ring-parts-returns-goal, ring-put-returns-goal
+from Rattle.tcp.crate.needs use
+    ring-get_and_sum-returns-clause-sum-goal, ring-get_and_sum-returns-then-len-eq0-clause-sum-goal,
+    ring-parts-returns-goal, ring-put-returns-goal
 from Rattle.tcp.specs.Lemmas.Ring use around, patched, reads-around, reads-straight, written-around, written-straight
+from Rattle.wire.specs.Checksum use ones_sum
+from Rattle.wire.specs.Lemmas.Checksum use Bytes-each
 from RattleGenerated.Prelude use inl, inr
-from native.List use drop, length, length-drop, take
-from std.List use ◌++◌
-from std.Path use ◌≡◌
+from native.List use drop, length, length-append, length-drop, take
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
 pub ring-put-returns {𝓁} : ring-put-returns-goal {𝓁}
 ring-put-returns known =
@@ -44,3 +48,33 @@ ring-parts-returns known =
             ≡ drop at ring ++ take (count - length (drop at ring)) (take at ring) = grind_qf in
         rw bytes (reads-around ring at count known.requires.start known.requires.size grind_qf)
   ]
+
+no_bytes : (l : List ℕ) → length l ≡ 0 → l ≡ []
+no_bytes [] _ = refl
+no_bytes (_ ∷ _) is = absurd (omega is)
+
+pub ring-get_and_sum-returns-then-len-eq0-clause-sum {𝓁} : ring-get_and_sum-returns-then-len-eq0-clause-sum-goal {𝓁}
+ring-get_and_sum-returns-then-len-eq0-clause-sum known =
+  let first = known.parts-first.result.0.now in
+  let out = known.split_at_mut-front.result in
+  let behind : out.1.new ≡ [] =
+    known.end-back ∙ known.split_at_mut-front.ensures.rest
+    ∙ no_bytes (drop known.len-2.result known.args.out.old)
+        (length-drop known.len-2.result known.args.out.old
+          ∙ (let e : length known.args.out.old - known.len-2.result ≡ 0 =
+              omega (known.parts-first.ensures.value.size, length-append first known.parts-first.result.1.now,
+                known.len.ensures.value, known.len-2.ensures.value, known.len-3.ensures.value, known.if-len-eq0.is) in e)) in
+  known.copy-sum.ensures.sum
+  ∙ ap ones_sum (sym (known.end-out ∙ known.split_at_mut-front.ensures.writes_back
+      ∙ ap₂ (λ (a b : List ℕ). a ++ b) (known.end-front ∙ known.copy-sum.ensures.copied) behind ∙ append-nil first))
+
+pub ring-get_and_sum-returns-clause-sum {𝓁} : ring-get_and_sum-returns-clause-sum-goal {𝓁}
+ring-get_and_sum-returns-clause-sum known =
+  let first = known.parts-first.result.0.now in
+  let second = known.parts-first.result.1.now in
+  known.join.ensures.value first second
+    (Bytes-each first known.parts-first.range-field-0-items) (Bytes-each second known.parts-first.range-field-1-items)
+    (sym known.len-4.ensures.value) (sym known.copy-sum.ensures.sum) (sym known.copy.ensures.sum)
+  ∙ ap ones_sum (sym (known.end-out ∙ known.split_at_mut-front.ensures.writes_back
+      ∙ ap₂ (λ (a b : List ℕ). a ++ b) (known.end-front ∙ known.copy-sum.ensures.copied)
+          (known.end-back ∙ known.copy.ensures.copied)))

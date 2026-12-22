@@ -1,7 +1,9 @@
+pub mod Buffers
 pub mod Checksum
 pub mod Examples
 pub mod Ipv4
 pub mod Ipv6
+pub mod Lanes
 pub mod Pseudo
 pub mod Tcp
 pub mod Udp

@@ -2,9 +2,10 @@
 
 //! The checksum over a pseudo-header and a segment, which UDP and TCP share.
 
-use crate::checksum::sum;
+use crate::checksum::{fold, sum};
 
 ghost { use Rattle.wire.specs.Checksum as sums };
+ghost { use Rattle.wire.specs.Lemmas.Checksum as plain };
 ghost { use Rattle.wire.specs.Pseudo as spec };
 
 /// The source and the destination, in this order.
@@ -14,32 +15,28 @@ pub enum Addresses {
     V6([u8; 16], [u8; 16]),
 }
 
-/// Ones' complement addition.
+/// The four big-endian 32-bit words of an IPv6 address.
 #[inline(always)]
-pub fn add(a: u16, b: u16) -> u16
-    ensures { result ≡ sums.ones_add a b }
+fn address_total(a: &[u8; 16]) -> u64
+    ensures { (result ≤ 2 ^ 34) × (plain.norm result ≡ plain.norm (plain.word_sum a.now)) }
 {
-    let total = a as u32 + b as u32;
-    (total % 65536 + total / 65536) as u16
+    u32::from_be_bytes([a[0], a[1], a[2], a[3]]) as u64 + u32::from_be_bytes([a[4], a[5], a[6], a[7]]) as u64
+        + u32::from_be_bytes([a[8], a[9], a[10], a[11]]) as u64 + u32::from_be_bytes([a[12], a[13], a[14], a[15]]) as u64
 }
 
-/// The sum of the pseudo-header.
-#[inline]
-pub fn pseudo_sum(addresses: &Addresses, protocol: u8, len: u16) -> u16
-    ensures { result ≡ sums.ones_sum (spec.pseudo_header addresses.now protocol len) }
-{
-    let [high, low] = len.to_be_bytes();
-    match addresses {
-        Addresses::V4(source, destination) => {
-            let [s0, s1, s2, s3] = source.to_be_bytes();
-            let [d0, d1, d2, d3] = destination.to_be_bytes();
-            sum(&[s0, s1, s2, s3, d0, d1, d2, d3, 0, protocol, high, low])
-        }
-        Addresses::V6(source, destination) => {
-            let rest = add(sum(destination), sum(&[0, 0, high, low, 0, 0, 0, protocol]));
-            add(sum(source), rest)
-        }
+/// A number that folds to the sum of the pseudo-header. More can be added to it before it is folded.
+#[inline(always)]
+pub(crate) fn pseudo_total(addresses: &Addresses, protocol: u8, len: u16) -> u64
+    ensures {
+        (result ≤ 2 ^ 36)
+        × (plain.norm result ≡ plain.norm (plain.word_sum (spec.pseudo_header addresses.now protocol len)))
     }
+{
+    let both = match addresses {
+        Addresses::V4(source, destination) => *source as u64 + *destination as u64,
+        Addresses::V6(source, destination) => address_total(source) + address_total(destination),
+    };
+    both + protocol as u64 + len as u64
 }
 
 /// The sum of the pseudo-header and the segment, which is 65535 if the segment's checksum is right.
@@ -48,5 +45,5 @@ pub fn segment_sum(addresses: &Addresses, protocol: u8, segment: &[u8]) -> u16
     requires { length segment.now ≤ 65535 }
     ensures { result ≡ spec.segment_sum addresses.now protocol segment.now }
 {
-    add(pseudo_sum(addresses, protocol, segment.len() as u16), sum(segment))
+    fold(pseudo_total(addresses, protocol, segment.len() as u16) + sum(segment) as u64)
 }

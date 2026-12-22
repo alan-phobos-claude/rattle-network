@@ -21,6 +21,8 @@ use std::{hint::black_box, mem::transmute, time::Instant};
 /// fragment_offset, ttl, protocol, source and destination.
 type Fields = [u32; 11];
 type Sum = unsafe extern "C" fn(*const u8, usize) -> u16;
+type CopySum = unsafe extern "C" fn(*mut u8, *const u8, usize) -> u16;
+type Join = unsafe extern "C" fn(u16, usize, u16) -> u16;
 type Parse = unsafe extern "C" fn(*const u8, usize, *mut Fields) -> bool;
 type Emit = unsafe extern "C" fn(*const Fields, *mut [u8; 20]);
 
@@ -147,6 +149,20 @@ fn same_sums(ours: &Stack, bytes: &[u8]) {
     assert_eq!(ours.sum(bytes), expected, "sum of {bytes:x?}");
 }
 
+/// Copies in two parts, as a ring gives a segment's text.
+fn copies_and_sums(copy: CopySum, join: Join, bytes: &[u8], split: usize) {
+    let (first, second) = bytes.split_at(split);
+    let mut out = vec![0xee; bytes.len() + 2];
+    let sums = [(1, first), (1 + split, second)].map(|(at, part)| {
+        let sum = unsafe { copy(out[at..].as_mut_ptr(), part.as_ptr(), part.len()) };
+        assert_eq!(sum, by_definition(part), "sum of {part:x?}");
+        sum
+    });
+    assert_eq!(out[1..=bytes.len()], *bytes);
+    assert_eq!((out[0], out[bytes.len() + 1]), (0xee, 0xee));
+    assert_eq!(unsafe { join(sums[0], split, sums[1]) }, by_definition(bytes), "{split} of {bytes:x?}");
+}
+
 /// Both read the packet the same or both refuse it. Gives whether they read it.
 fn same_header(ours: &Stack, packet: &[u8]) -> bool {
     let read = ours.parse(packet);
@@ -163,6 +179,9 @@ fn same_header(ours: &Stack, packet: &[u8]) -> bool {
 
 fn test() {
     let (ours, _) = rattle();
+    let (copy, join) = unsafe {
+        (transmute::<*mut c_void, CopySum>(rattle_function("rattle_copy")), transmute::<*mut c_void, Join>(rattle_function("rattle_join")))
+    };
     let mut random = Random(0x1234_5678_9abc);
     let mut bytes = vec![0; 66_000];
     for round in 0..60 {
@@ -172,7 +191,9 @@ fn test() {
         for len in 0..600 {
             let start = random.below(64);
             same_sums(&ours, &bytes[start..start + len]);
+            copies_and_sums(copy, join, &bytes[start..start + len], random.below(len + 1));
         }
+        copies_and_sums(copy, join, &bytes, random.below(bytes.len() + 1));
         same_sums(&ours, &bytes[..60_000 + random.below(6000)]);
     }
 
