@@ -3,12 +3,32 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.core.specs.Sequences.Slice.Nested use flattened
-from Rattle.wire.crate.given use checksum-sum-given
+from Rattle.wire.crate.given use checksum-sum-given, tcp-push_sack-given, tcp-read_options-given
 from Rattle.wire.specs.Lemmas.Checksum use SumSoFar
-from std.List use ◌++◌
+from Rattle.wire.specs.Lemmas.Tcp use Written, reads
+from Rattle.wire.specs.Tcp use decode_options, words
+from native.List use length, take
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
 
 abbrev pub checksum-sum {𝓁} : checksum-sum-given {𝓁, _}
 checksum-sum = record {
   words = λ now. SumSoFar now.bytes.now (flattened now.words-iterator ++ now.rest.now) now.total;
+}
+
+abbrev pub tcp-read_options {𝓁} : tcp-read_options-given {𝓁, _}
+tcp-read_options = record {
+  options = λ now. reads now.rest.now now.options ≡ decode_options now.bytes.now;
+  options-measure = λ now. length now.rest;
+}
+
+abbrev pub tcp-push_sack {𝓁} : tcp-push_sack-given {𝓁, _}
+tcp-push_sack = record {
+  edges = λ now.
+    (now.i ≤ 2 * now.blocks)
+    × Written now.args.bytes.old now.bytes.old now.at now.end
+        ([ 1, 1, 5, 2 + 8 * now.blocks ] ++ words (take now.i now.edges.now));
+  edges-measure = λ now. 2 * now.blocks - now.i;
 }

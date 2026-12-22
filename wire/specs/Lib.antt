@@ -3,4 +3,5 @@ pub mod Ipv4
 pub mod Ipv6
 pub mod Lemmas
 pub mod Pseudo
+pub mod Tcp
 pub mod Udp

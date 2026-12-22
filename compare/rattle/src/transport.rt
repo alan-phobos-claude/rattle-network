@@ -6,7 +6,7 @@ use core::slice::from_raw_parts;
 use wire::pseudo::Addresses;
 use wire::{ipv6, udp};
 
-unsafe fn read_addresses(is_v6: bool, addresses: *const [[u8; 16]; 2]) -> Addresses {
+pub unsafe fn read_addresses(is_v6: bool, addresses: *const [[u8; 16]; 2]) -> Addresses {
     let [s, d] = unsafe { *addresses };
     if is_v6 {
         Addresses::V6(s, d)

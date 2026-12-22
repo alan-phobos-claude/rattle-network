@@ -20,10 +20,10 @@ pub record InRange (h : Header) : Type 0 where
   pub destination : length h.destination ≡ 16
 
 -- What is in front of an append.
-take-front : (a b : List ℕ) (n : ℕ) → length a ≡ n → take n (a ++ b) ≡ a
+pub take-front : (a b : List ℕ) (n : ℕ) → length a ≡ n → take n (a ++ b) ≡ a
 take-front a b n is = take-append_of_le n a b (omega is) ∙ take_of_length-le a (omega is)
 
-drop-front : (a b : List ℕ) (n : ℕ) → length a ≡ n → drop n (a ++ b) ≡ b
+pub drop-front : (a b : List ℕ) (n : ℕ) → length a ≡ n → drop n (a ++ b) ≡ b
 drop-front [] b n is = ap (λ k. drop k b) (sym is)
 drop-front (x ∷ a) b (suc n) is = drop-front a b n (omega is)
 drop-front (x ∷ a) b zero is = absurd (omega is)

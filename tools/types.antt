@@ -6,6 +6,7 @@
 from Prim.Native.Nat use ℕ
 from std.Bool use Bool
 from std.List use List
+from std.Option use Option
 
 -- ipv4.rt
 pub record ipv4-Header : Type 0 where
@@ -41,3 +42,30 @@ pub record ipv6-Header : Type 0 where
   pub hop_limit : ℕ
   pub source : List ℕ
   pub destination : List ℕ
+
+-- tcp.rt
+pub record tcp-Options : Type 0 where
+  pub mss : Option ℕ
+  pub window_scale : Option ℕ
+  pub sack_permitted : Bool
+  pub sack_blocks : ℕ
+  pub sack_edges : List ℕ
+  pub timestamps : Option (ℕ × ℕ)
+
+pub record tcp-Header : Type 0 where
+  pub source_port : ℕ
+  pub destination_port : ℕ
+  pub sequence : ℕ
+  pub acknowledgment : ℕ
+  pub header_len : ℕ
+  pub cwr : Bool
+  pub ece : Bool
+  pub urg : Bool
+  pub ack : Bool
+  pub psh : Bool
+  pub rst : Bool
+  pub syn : Bool
+  pub fin : Bool
+  pub window : ℕ
+  pub urgent : ℕ
+  pub options : Option tcp-Options

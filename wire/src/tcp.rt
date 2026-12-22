@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: MIT
+
+//! The TCP header of RFC 9293, with the options of RFC 7323 and RFC 2018.
+
+use crate::checksum::sum;
+use crate::pseudo::{Addresses, add, pseudo_sum, segment_sum};
+
+ghost { use Rattle.wire.specs.Ipv4 as reading };
+ghost { use Rattle.wire.specs.Lemmas.Tcp as lemmas };
+ghost { use Rattle.wire.specs.Tcp as spec };
+
+/// The options that we know. Keep `tools/types.antt` the same.
+#[derive(Clone, Copy)]
+pub struct Options {
+    /// The maximum segment size. Only a SYN has it.
+    pub mss: Option<u16>,
+    /// A shift count, which may be over the 14 that RFC 7323 allows. Only a SYN has it.
+    pub window_scale: Option<u8>,
+    /// Only a SYN has it.
+    pub sack_permitted: bool,
+    /// From 0 to 4.
+    pub sack_blocks: u8,
+    /// The left and the right edge of each block. Those behind the last block are 0.
+    pub sack_edges: [u32; 8],
+    /// The sender's timestamp, and the one that it echoes.
+    pub timestamps: Option<(u32, u32)>,
+}
+
+/// A header's fields. Keep `tools/types.antt` the same.
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub sequence: u32,
+    pub acknowledgment: u32,
+    /// In bytes, options included, from 20 to 60.
+    pub header_len: u8,
+    pub cwr: bool,
+    pub ece: bool,
+    pub urg: bool,
+    pub ack: bool,
+    pub psh: bool,
+    pub rst: bool,
+    pub syn: bool,
+    pub fin: bool,
+    pub window: u16,
+    pub urgent: u16,
+    /// `None` if they are malformed. RFC 9293 suggests to reset the connection then.
+    pub options: Option<Options>,
+}
+
+pub const NO_OPTIONS: Options = Options {
+    mss: None,
+    window_scale: None,
+    sack_permitted: false,
+    sack_blocks: 0,
+    sack_edges: [0; 8],
+    timestamps: None,
+};
+
+/// The edge at `at`, or 0 behind the end.
+#[inline(always)]
+fn edge(body: &[u8], at: usize) -> u32
+    requires { (length body.now % 4 ≡ 0) × (at % 4 ≡ 0) × (at ≤ 28) }
+    ensures { result ≡ reading.u32_at body.now at }
+{
+    if at < body.len() {
+        u32::from_be_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]])
+    } else {
+        0
+    }
+}
+
+/// Adds one option to those before it. `body` is without the kind and the length.
+fn read_one(kind: u8, body: &[u8], before: Options) -> Option<Options>
+    ensures { result ≡ spec.one kind body.now before }
+{
+    let mut options = before;
+    match kind {
+        2 => {
+            if body.len() != 2 {
+                return None;
+            }
+            options.mss = Some(u16::from_be_bytes([body[0], body[1]]));
+        }
+        3 => {
+            if body.len() != 1 {
+                return None;
+            }
+            options.window_scale = Some(body[0]);
+        }
+        4 => {
+            if body.len() != 0 {
+                return None;
+            }
+            options.sack_permitted = true;
+        }
+        5 => {
+            if body.len() % 8 != 0 || body.len() < 8 || body.len() > 32 {
+                return None;
+            }
+            options.sack_blocks = (body.len() / 8) as u8;
+            options.sack_edges = [
+                edge(body, 0), edge(body, 4), edge(body, 8), edge(body, 12),
+                edge(body, 16), edge(body, 20), edge(body, 24), edge(body, 28),
+            ];
+        }
+        8 => {
+            if body.len() != 8 {
+                return None;
+            }
+            options.timestamps = Some((
+                u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+                u32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+            ));
+        }
+        _ => {}
+    }
+    Some(options)
+}
+
+/// Reads the bytes between the fixed header and the payload. `None` if they are malformed.
+pub fn read_options(bytes: &[u8]) -> Option<Options>
+    ensures { result ≡ spec.decode_options bytes.now }
+{
+    let mut rest = bytes;
+    let mut options = NO_OPTIONS;
+    'options: while let Some((&kind, after)) = rest.split_first() {
+        if kind == 0 {
+            return Some(options);
+        }
+        if kind == 1 {
+            rest = after;
+        } else {
+            let (&len, after) = after.split_first()?;
+            if len < 2 || after.len() < len as usize - 2 {
+                return None;
+            }
+            let (body, next) = after.split_at(len as usize - 2);
+            options = read_one(kind, body, options)?;
+            rest = next;
+        }
+    }
+    Some(options)
+}
+
+/// Reads the segment that is an IP packet's whole payload. Its own payload is then `segment[header_len..]`.
+///
+/// It gives `None` for exactly those that the spec refuses: a wrong length, data offset or checksum.
+pub fn parse(addresses: &Addresses, segment: &[u8]) -> Option<Header>
+    ensures { result ≡ spec.decode addresses.now segment.now }
+{
+    let (fixed, _) = segment.split_first_chunk::<20>()?;
+    let header_len = fixed[12] / 16 * 4;
+    if segment.len() > 65535 || header_len < 20 || segment.len() < header_len as usize {
+        return None;
+    }
+    if segment_sum(addresses, 6, segment) != 65535 {
+        return None;
+    }
+    let flags = fixed[13];
+    Some(Header {
+        source_port: u16::from_be_bytes([fixed[0], fixed[1]]),
+        destination_port: u16::from_be_bytes([fixed[2], fixed[3]]),
+        sequence: u32::from_be_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]),
+        acknowledgment: u32::from_be_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]),
+        header_len,
+        cwr: flags / 128 % 2 == 1,
+        ece: flags / 64 % 2 == 1,
+        urg: flags / 32 % 2 == 1,
+        ack: flags / 16 % 2 == 1,
+        psh: flags / 8 % 2 == 1,
+        rst: flags / 4 % 2 == 1,
+        syn: flags / 2 % 2 == 1,
+        fin: flags % 2 == 1,
+        window: u16::from_be_bytes([fixed[14], fixed[15]]),
+        urgent: u16::from_be_bytes([fixed[18], fixed[19]]),
+        options: read_options(&segment[20..header_len as usize]),
+    })
+}
+
+/// Writes one word at `at`, and gives where it ends.
+#[inline(always)]
+fn push(bytes: &mut [u8; 40], at: usize, word: [u8; 4]) -> usize
+    requires { at + 4 ≤ 40 }
+    ensures { lemmas.Written bytes.old bytes.new at result word }
+{
+    bytes[at..at + 4].copy_from_slice(&word);
+    at + 4
+}
+
+#[inline(always)]
+fn push_mss(bytes: &mut [u8; 40], at: usize, mss: Option<u16>) -> usize
+    requires { at + length (spec.mss_bytes mss) ≤ 40 }
+    ensures { lemmas.Written bytes.old bytes.new at result (spec.mss_bytes mss) }
+{
+    match mss {
+        None => at,
+        Some(n) => {
+            let [high, low] = n.to_be_bytes();
+            push(bytes, at, [2, 4, high, low])
+        }
+    }
+}
+
+#[inline(always)]
+fn push_window_scale(bytes: &mut [u8; 40], at: usize, scale: Option<u8>) -> usize
+    requires { at + length (spec.window_scale_bytes scale) ≤ 40 }
+    ensures { lemmas.Written bytes.old bytes.new at result (spec.window_scale_bytes scale) }
+{
+    match scale {
+        None => at,
+        Some(n) => push(bytes, at, [1, 3, 3, n]),
+    }
+}
+
+#[inline(always)]
+fn push_sack_permitted(bytes: &mut [u8; 40], at: usize, permitted: bool) -> usize
+    requires { at + length (spec.sack_permitted_bytes permitted) ≤ 40 }
+    ensures { lemmas.Written bytes.old bytes.new at result (spec.sack_permitted_bytes permitted) }
+{
+    if permitted { push(bytes, at, [1, 1, 4, 2]) } else { at }
+}
+
+#[inline(always)]
+fn push_timestamps(bytes: &mut [u8; 40], at: usize, timestamps: Option<(u32, u32)>) -> usize
+    requires { at + length (spec.timestamps_bytes timestamps) ≤ 40 }
+    ensures { lemmas.Written bytes.old bytes.new at result (spec.timestamps_bytes timestamps) }
+{
+    match timestamps {
+        None => at,
+        Some((value, echo)) => {
+            let first = push(bytes, at, [1, 1, 8, 10]);
+            let second = push(bytes, first, value.to_be_bytes());
+            push(bytes, second, echo.to_be_bytes())
+        }
+    }
+}
+
+fn push_sack(bytes: &mut [u8; 40], at: usize, blocks: u8, edges: &[u32; 8]) -> usize
+    requires { (blocks ≤ 4) × (at + length (spec.sack_bytes blocks edges.now) ≤ 40) }
+    ensures { lemmas.Written bytes.old bytes.new at result (spec.sack_bytes blocks edges.now) }
+{
+    if blocks == 0 {
+        return at;
+    }
+    let mut end = push(bytes, at, [1, 1, 5, 2 + 8 * blocks]);
+    let mut i = 0;
+    'edges: while i < 2 * blocks as usize {
+        end = push(bytes, end, edges[i].to_be_bytes());
+        i += 1;
+    }
+    end
+}
+
+/// The options, and how many bytes they take.
+fn write_options(options: &Options) -> ([u8; 40], usize)
+    requires { (options.now.sack_blocks ≤ 4) × (length (spec.encode_options options.now) ≤ 40) }
+    ensures {
+        (result.1 ≡ length (spec.encode_options options.now))
+        × (take result.1 result.0 ≡ spec.encode_options options.now)
+    }
+{
+    let mut bytes = [0; 40];
+    let end = push_mss(&mut bytes, 0, options.mss);
+    let end = push_window_scale(&mut bytes, end, options.window_scale);
+    let end = push_sack_permitted(&mut bytes, end, options.sack_permitted);
+    let end = push_timestamps(&mut bytes, end, options.timestamps);
+    let end = push_sack(&mut bytes, end, options.sack_blocks, &options.sack_edges);
+    (bytes, end)
+}
+
+/// Writes the header that goes before `payload`, with the checksum of both. It is the first `header_len` bytes.
+pub fn emit(addresses: &Addresses, header: &Header, payload: &[u8]) -> [u8; 60]
+    requires { spec.Encodes header.now payload.now }
+    ensures { take header.now.header_len result ≡ spec.encode addresses.now header.now payload.now }
+{
+    let (options, options_len) = match &header.options {
+        None => ([0; 40], 0),
+        Some(options) => write_options(options),
+    };
+    let flags = header.cwr as u8 * 128 + header.ece as u8 * 64 + header.urg as u8 * 32 + header.ack as u8 * 16
+        + header.psh as u8 * 8 + header.rst as u8 * 4 + header.syn as u8 * 2 + header.fin as u8;
+    let [s0, s1] = header.source_port.to_be_bytes();
+    let [d0, d1] = header.destination_port.to_be_bytes();
+    let [q0, q1, q2, q3] = header.sequence.to_be_bytes();
+    let [a0, a1, a2, a3] = header.acknowledgment.to_be_bytes();
+    let [w0, w1] = header.window.to_be_bytes();
+    let [u0, u1] = header.urgent.to_be_bytes();
+    let offset = header.header_len / 4 * 16;
+    let len = (header.header_len as usize + payload.len()) as u16;
+    let mut fixed = [
+        s0, s1, d0, d1, q0, q1, q2, q3, a0, a1, a2, a3, offset, flags, w0, w1, 0, 0, u0, u1,
+    ];
+    let front = add(add(pseudo_sum(addresses, 6, len), sum(&fixed)), sum(&options[..options_len]));
+    let [c0, c1] = (65535 - add(front, sum(payload))).to_be_bytes();
+    fixed[16] = c0;
+    fixed[17] = c1;
+    let mut bytes = [0; 60];
+    bytes[..20].copy_from_slice(&fixed);
+    bytes[20..].copy_from_slice(&options);
+    bytes
+}

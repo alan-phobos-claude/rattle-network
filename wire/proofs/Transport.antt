@@ -24,7 +24,7 @@ from std.Option use some
 from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
 -- From what the compiler knows of any `&Addresses`.
-known_range : (a : Addresses)
+pub known_range : (a : Addresses)
     → ((s d : ℕ) → a ≡ V4 s d → (s < 2 ^ 32) × (d < 2 ^ 32))
     → ((s d : List ℕ) → a ≡ V6 s d → (length s ≡ 16) × (((i x : ℕ) → get_elem? s i ≡ some x → x < 256)
         × ((length d ≡ 16) × ((i x : ℕ) → get_elem? d i ≡ some x → x < 256))))

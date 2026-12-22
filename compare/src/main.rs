@@ -6,6 +6,7 @@
 //! take the packets of its fuzzer's corpus.
 
 mod smoltcp_checksum;
+mod tcp;
 mod transport;
 
 use smoltcp::phy::ChecksumCapabilities;
@@ -249,9 +250,11 @@ fn main() {
     if what.as_deref() != Some("bench") {
         test();
         transport::test();
+        tcp::test();
     }
     if what.as_deref() != Some("test") {
         bench();
         transport::bench();
+        tcp::bench();
     }
 }

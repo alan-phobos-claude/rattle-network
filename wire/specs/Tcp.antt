@@ -1,0 +1,196 @@
+-- SPDX-License-Identifier: MIT
+
+-- The TCP header, as RFC 9293 defines it in 3.1 and 3.2, with the options of RFC 7323 (window scale, timestamps)
+-- and RFC 2018 (SACK-permitted, SACK).
+--
+-- What a receiver does where the RFCs leave room, or where we chose:
+-- * A segment is refused for a wrong length, data offset or checksum, and for nothing else. Ports, combinations of
+--   flags and the urgent pointer are for the caller to judge.
+-- * The four reserved bits are ignored on receipt and sent as zero (3.1).
+-- * An option of an unknown kind is skipped by its length (MUST-6).
+-- * The options are malformed if a length is below 2 or goes past the header (MUST-7), or if a kind that we know has
+--   a length that isn't its own. The segment is then still read, with `options` as `none`: its checksum was right, so
+--   the sender did write this. The caller decides, and MUST-7 suggests to reset the connection and log the cause.
+-- * Nothing after an End of Option List is looked at.
+-- * Of two options of one kind, the later one counts.
+-- * An option counts in any segment. The caller has to ignore those that belong on a SYN (MSS, window scale,
+--   SACK-permitted) elsewhere, and to cap a window scale at 14 (RFC 7323, 2.3).
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Rattle.wire.specs.Checksum use checksum
+from Rattle.wire.specs.Ipv4 use u8_at, u16_at, u32_at
+from Rattle.wire.specs.Pseudo use bytes32, pseudo_header, segment_sum
+from Rattle.wire.types use pseudo-Addresses as Addresses, tcp-Header as Header, tcp-Options as Options
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Options
+
+abbrev pub nothing : Options
+nothing = record {
+  mss = none;
+  window_scale = none;
+  sack_permitted = false;
+  sack_blocks = 0;
+  sack_edges = [ 0, 0, 0, 0, 0, 0, 0, 0 ];
+  timestamps = none;
+}
+
+-- One option's body, which is without its kind and length, on top of the options before it.
+-- A SACK option has one to four blocks of two edges. Edges that aren't there are read as 0.
+abbrev pub one : (kind : ℕ) (body : List ℕ) → Options → Option Options
+one kind body o =
+    cond (eqb kind 2) (cond (eqb (length body) 2) (some (record o { mss = some (u16_at body 0) })) none)
+    (cond (eqb kind 3) (cond (eqb (length body) 1) (some (record o { window_scale = some (u8_at body 0) })) none)
+    (cond (eqb kind 4) (cond (eqb (length body) 0) (some (record o { sack_permitted = true })) none)
+    (cond (eqb kind 5) (cond (eqb (length body % 8) 0 && leb 8 (length body) && leb (length body) 32)
+        (some (record o {
+          sack_blocks = length body / 8;
+          sack_edges = [
+            u32_at body 0, u32_at body 4, u32_at body 8, u32_at body 12,
+            u32_at body 16, u32_at body 20, u32_at body 24, u32_at body 28
+          ];
+        }))
+        none)
+    (cond (eqb kind 8) (cond (eqb (length body) 8) (some (record o { timestamps = some (u32_at body 0, u32_at body 4) })) none)
+    (some o)))))
+
+abbrev pub after_one : (next : List ℕ → Options → Option Options) (bytes : List ℕ) → Option Options → Option Options
+after_one _ _ none = none
+after_one next bytes (some o) = next bytes o
+
+-- An option that has a length, which counts the kind and itself. `next` reads what follows it.
+abbrev pub after_kind : (next : List ℕ → Options → Option Options) (kind : ℕ) (bytes : List ℕ) → Options → Option Options
+after_kind _ _ [] _ = none
+after_kind next kind (len ∷ rest) o =
+    cond (leb 2 len && leb (len - 2) (length rest))
+      (after_one next (drop (len - 2) rest) (one kind (take (len - 2) rest) o))
+      none
+
+-- Every option takes at least one byte, so the number of bytes is enough steps.
+abbrev pub read_options : (steps : ℕ) (bytes : List ℕ) → Options → Option Options
+read_options _ [] o = some o
+read_options zero (_ ∷ _) o = some o
+read_options (suc steps) (kind ∷ rest) o =
+    cond (eqb kind 0) (some o)
+    (cond (eqb kind 1) (read_options steps rest o)
+    (after_kind (read_options steps) kind rest o))
+
+abbrev pub decode_options : List ℕ → Option Options
+decode_options bytes = read_options (length bytes) bytes nothing
+
+-- ---- The header
+
+-- The data offset counts 32-bit words, and `header_len` bytes.
+abbrev pub header_len : List ℕ → ℕ
+header_len segment = u8_at segment 12 / 16 * 4
+
+-- No IP payload is longer than 65535 bytes.
+abbrev pub is_valid : Addresses → List ℕ → Bool
+is_valid addresses segment =
+    leb 20 (length segment)
+    && leb (length segment) 65535
+    && leb 20 (header_len segment)
+    && leb (header_len segment) (length segment)
+    && eqb (segment_sum addresses 6 segment) 65535
+
+abbrev pub fields : List ℕ → Header
+fields segment = record {
+  source_port = u16_at segment 0;
+  destination_port = u16_at segment 2;
+  sequence = u32_at segment 4;
+  acknowledgment = u32_at segment 8;
+  header_len = header_len segment;
+  cwr = eqb (u8_at segment 13 / 128 % 2) 1;
+  ece = eqb (u8_at segment 13 / 64 % 2) 1;
+  urg = eqb (u8_at segment 13 / 32 % 2) 1;
+  ack = eqb (u8_at segment 13 / 16 % 2) 1;
+  psh = eqb (u8_at segment 13 / 8 % 2) 1;
+  rst = eqb (u8_at segment 13 / 4 % 2) 1;
+  syn = eqb (u8_at segment 13 / 2 % 2) 1;
+  fin = eqb (u8_at segment 13 % 2) 1;
+  window = u16_at segment 14;
+  urgent = u16_at segment 18;
+  options = decode_options (drop 20 (take (header_len segment) segment));
+}
+
+abbrev pub decode : Addresses → List ℕ → Option Header
+decode addresses segment = cond (is_valid addresses segment) (some (fields segment)) none
+
+-- ---- Writing
+
+-- Each option is filled up to whole words with No-Operations in front, as RFC 7323, appendix A does it.
+abbrev pub mss_bytes : Option ℕ → List ℕ
+mss_bytes none = []
+mss_bytes (some n) = [ 2, 4, n / 256, n % 256 ]
+
+abbrev pub window_scale_bytes : Option ℕ → List ℕ
+window_scale_bytes none = []
+window_scale_bytes (some n) = [ 1, 3, 3, n ]
+
+abbrev pub sack_permitted_bytes : Bool → List ℕ
+sack_permitted_bytes false = []
+sack_permitted_bytes true = [ 1, 1, 4, 2 ]
+
+abbrev pub timestamps_bytes : Option (ℕ × ℕ) → List ℕ
+timestamps_bytes none = []
+timestamps_bytes (some (value, echo)) = [ 1, 1, 8, 10 ] ++ bytes32 value ++ bytes32 echo
+
+abbrev pub words : List ℕ → List ℕ
+words [] = []
+words (edge ∷ rest) = bytes32 edge ++ words rest
+
+abbrev pub sack_bytes : (blocks : ℕ) (edges : List ℕ) → List ℕ
+sack_bytes zero _ = []
+sack_bytes (suc more) edges = [ 1, 1, 5, 10 + 8 * more ] ++ words (take (2 + 2 * more) edges)
+
+abbrev pub encode_options : Options → List ℕ
+encode_options o =
+    mss_bytes o.mss ++ (window_scale_bytes o.window_scale ++ (sack_permitted_bytes o.sack_permitted
+    ++ (timestamps_bytes o.timestamps ++ sack_bytes o.sack_blocks o.sack_edges)))
+
+-- A header whose options were malformed is written without any.
+abbrev pub option_bytes : Option Options → List ℕ
+option_bytes none = []
+option_bytes (some o) = encode_options o
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+abbrev pub flags : Header → ℕ
+flags h =
+    bit h.cwr * 128 + bit h.ece * 64 + bit h.urg * 32 + bit h.ack * 16
+    + bit h.psh * 8 + bit h.rst * 4 + bit h.syn * 2 + bit h.fin
+
+abbrev pub before_checksum : Header → List ℕ
+before_checksum h = [
+  h.source_port / 256, h.source_port % 256, h.destination_port / 256, h.destination_port % 256,
+  h.sequence / 16777216, h.sequence / 65536 % 256, h.sequence / 256 % 256, h.sequence % 256,
+  h.acknowledgment / 16777216, h.acknowledgment / 65536 % 256, h.acknowledgment / 256 % 256, h.acknowledgment % 256,
+  h.header_len / 4 * 16, flags h, h.window / 256, h.window % 256
+]
+
+abbrev pub after_checksum : Header → List ℕ
+after_checksum h = h.urgent / 256 ∷ h.urgent % 256 ∷ option_bytes h.options
+
+abbrev pub header_checksum : Addresses → Header → (payload : List ℕ) → ℕ
+header_checksum addresses h payload =
+    checksum (pseudo_header addresses 6 (h.header_len + length payload)
+      ++ (before_checksum h ++ (0 ∷ 0 ∷ (after_checksum h ++ payload))))
+
+-- `header_len` bytes, which go right before the payload.
+abbrev pub encode : Addresses → Header → (payload : List ℕ) → List ℕ
+encode addresses h payload =
+    before_checksum h
+    ++ (header_checksum addresses h payload / 256 ∷ header_checksum addresses h payload % 256 ∷ after_checksum h)
+
+-- What `encode` can write. The other fields fit their types.
+pub record Encodes (h : Header) (payload : List ℕ) : Type 0 where
+  pub whole : h.header_len ≡ 20 + length (option_bytes h.options)
+  pub room : h.header_len ≤ 60
+  pub fits : h.header_len + length payload ≤ 65535
+  pub blocks : (o : Options) → h.options ≡ some o → o.sack_blocks ≤ 4

@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT
+
+//! TCP by C's calling convention. `compare/src/tcp.rs` says what the fields are.
+
+use crate::transport::read_addresses;
+use core::slice::from_raw_parts;
+use wire::tcp::{self, Header, NO_OPTIONS, Options};
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_tcp_parse(
+    is_v6: bool, addresses: *const [[u8; 16]; 2], start: *const u8, len: usize, fields: *mut [u32; 26],
+) -> bool {
+    let addresses = unsafe { read_addresses(is_v6, addresses) };
+    let h = match tcp::parse(&addresses, unsafe { from_raw_parts(start, len) }) {
+        None => return false,
+        Some(h) => h,
+    };
+    let flags = h.cwr as u32 * 128 + h.ece as u32 * 64 + h.urg as u32 * 32 + h.ack as u32 * 16
+        + h.psh as u32 * 8 + h.rst as u32 * 4 + h.syn as u32 * 2 + h.fin as u32;
+    let (read, o) = match h.options {
+        None => (0, NO_OPTIONS),
+        Some(o) => (1, o),
+    };
+    let (has_mss, mss) = match o.mss { None => (0, 0), Some(n) => (1, n as u32) };
+    let (has_scale, scale) = match o.window_scale { None => (0, 0), Some(n) => (1, n as u32) };
+    let (has_time, value, echo) = match o.timestamps { None => (0, 0, 0), Some((v, e)) => (1, v, e) };
+    let e = o.sack_edges;
+    unsafe {
+        *fields = [
+            h.source_port as u32, h.destination_port as u32, h.sequence, h.acknowledgment, h.header_len as u32, flags,
+            h.window as u32, h.urgent as u32, read, has_mss, mss, has_scale, scale, o.sack_permitted as u32,
+            o.sack_blocks as u32, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], has_time, value, echo,
+        ];
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_tcp_emit(
+    is_v6: bool, addresses: *const [[u8; 16]; 2], fields: *const [u32; 26], start: *const u8, len: usize,
+    header: *mut [u8; 60],
+) {
+    let addresses = unsafe { read_addresses(is_v6, addresses) };
+    let f = unsafe { *fields };
+    let options = Options {
+        mss: if f[9] != 0 { Some(f[10] as u16) } else { None },
+        window_scale: if f[11] != 0 { Some(f[12] as u8) } else { None },
+        sack_permitted: f[13] != 0,
+        sack_blocks: f[14] as u8,
+        sack_edges: [f[15], f[16], f[17], f[18], f[19], f[20], f[21], f[22]],
+        timestamps: if f[23] != 0 { Some((f[24], f[25])) } else { None },
+    };
+    let h = Header {
+        source_port: f[0] as u16,
+        destination_port: f[1] as u16,
+        sequence: f[2],
+        acknowledgment: f[3],
+        header_len: f[4] as u8,
+        cwr: f[5] / 128 % 2 == 1,
+        ece: f[5] / 64 % 2 == 1,
+        urg: f[5] / 32 % 2 == 1,
+        ack: f[5] / 16 % 2 == 1,
+        psh: f[5] / 8 % 2 == 1,
+        rst: f[5] / 4 % 2 == 1,
+        syn: f[5] / 2 % 2 == 1,
+        fin: f[5] % 2 == 1,
+        window: f[6] as u16,
+        urgent: f[7] as u16,
+        options: if f[8] != 0 { Some(options) } else { None },
+    };
+    unsafe { *header = tcp::emit(&addresses, &h, from_raw_parts(start, len)) };
+}

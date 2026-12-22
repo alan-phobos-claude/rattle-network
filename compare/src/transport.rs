@@ -14,7 +14,7 @@ use std::mem::transmute;
 use std::slice::from_raw_parts;
 
 /// The source and the destination. An IPv4 address is in the first four bytes.
-type Pair = [[u8; 16]; 2];
+pub type Pair = [[u8; 16]; 2];
 /// source_port, destination_port and len.
 type UdpFields = [u32; 3];
 type UdpParse = unsafe extern "C" fn(bool, *const Pair, *const u8, usize, *mut UdpFields) -> bool;
@@ -64,7 +64,7 @@ fn rattle() -> Stack {
     }
 }
 
-fn addresses(is_v6: bool, pair: &Pair) -> [IpAddress; 2] {
+pub fn addresses(is_v6: bool, pair: &Pair) -> [IpAddress; 2] {
     pair.map(|a| {
         if is_v6 {
             IpAddress::Ipv6(Ipv6Address::from(a))
@@ -134,7 +134,7 @@ const SMOLTCP: Stack = Stack {
     udp_parse: smoltcp_udp_parse, udp_emit: smoltcp_udp_emit,
 };
 
-fn random_pair(random: &mut Random) -> Pair {
+pub fn random_pair(random: &mut Random) -> Pair {
     [0; 2].map(|_: u8| [0; 16].map(|_: u8| random.next() as u8))
 }
 
@@ -154,7 +154,7 @@ fn pseudo_header(is_v6: bool, pair: &Pair, protocol: u8, len: usize) -> Vec<u8> 
     all
 }
 
-fn sum_with_pseudo_header(is_v6: bool, pair: &Pair, protocol: u8, segment: &[u8]) -> u16 {
+pub fn sum_with_pseudo_header(is_v6: bool, pair: &Pair, protocol: u8, segment: &[u8]) -> u16 {
     let mut all = pseudo_header(is_v6, pair, protocol, segment.len());
     all.extend_from_slice(segment);
     by_definition(&all)
@@ -206,7 +206,7 @@ fn same_udp(ours: &Stack, is_v6: bool, pair: &Pair, datagram: &[u8], counts: &mu
 }
 
 /// Changes some packets, and cuts some short or adds to them.
-fn mutate(random: &mut Random, round: usize, packet: &mut Vec<u8>) {
+pub fn mutate(random: &mut Random, round: usize, packet: &mut Vec<u8>) {
     let at = random.below(packet.len());
     if round % 2 == 0 {
         packet[at] = random.next() as u8;
@@ -283,7 +283,7 @@ fn test_ipv6(ours: &Stack) {
 }
 
 /// Every place in every file of smoltcp's fuzzer's corpus, as if a packet started there.
-fn corpus(mut each: impl FnMut(&[u8])) {
+pub fn corpus(mut each: impl FnMut(&[u8])) {
     let Some(smoltcp) = std::env::var_os("SMOLTCP") else { return };
     for file in std::fs::read_dir(std::path::Path::new(&smoltcp).join("fuzz/corpus/packet_parser")).unwrap() {
         let frame = std::fs::read(file.unwrap().path()).unwrap();
@@ -292,7 +292,7 @@ fn corpus(mut each: impl FnMut(&[u8])) {
 }
 
 /// The addresses of a packet that has an IPv4 header just before its last `len` bytes, if the header has no options.
-fn addresses_before(packet: &[u8]) -> Option<(Pair, &[u8])> {
+pub fn addresses_before(packet: &[u8]) -> Option<(Pair, &[u8])> {
     let mut pair = [[0; 16]; 2];
     pair[0][..4].copy_from_slice(packet.get(12..16)?);
     pair[1][..4].copy_from_slice(packet.get(16..20)?);
