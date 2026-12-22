@@ -1,9 +1,10 @@
 # rattle-network
 
-A formally verified, high-performance IPv4 TCP/UDP network stack written in
+A formally verified, high-performance TCP/UDP network stack for IPv4 and IPv6, written in
 [Rattle](https://github.com/anthropics/rattle).
 
-Status: the first crate, [`wire`](wire/README.md), has a proved checksum and IPv4 header. See [PLAN.md](PLAN.md) for the rest.
+Status: the first crate, [`wire`](wire/README.md), has proved IPv4, IPv6, UDP and TCP headers and their checksums. `tcp` has begun
+with sequence numbers. See [PLAN.md](PLAN.md) for the rest.
 
 ## Building
 

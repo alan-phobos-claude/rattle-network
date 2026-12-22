@@ -1,10 +1,11 @@
 # rattle-network: plan
 
-A formally verified, high-performance IPv4 TCP/UDP stack written in
+A formally verified, high-performance TCP/UDP stack for IPv4 and IPv6 written in
 [Rattle](https://github.com/anthropics/rattle). Think of smoltcp's scope, with two differences:
 - **Proved correct:** every packet path is proved, down to the x86 executable, to match a small
   RFC-derived specification.
-- **Built for throughput:** zero-copy, batched, allocation-free on the hot path, with SIMD where it pays.
+- **Built for throughput:** zero-copy, batched, allocation-free on the hot path, and written in loops
+  that the compiler vectorizes.
 
 ## 1. What Rattle gives us, and what it doesn't
 
@@ -16,7 +17,7 @@ Facts from the Rattle repo (December 2026 research preview) that shape this plan
 | `#![total]` code is proved to terminate and never panic, but it cannot do IO. | The design is **sans-IO**: a total, pure core, plus a thin IO driver that is not total. |
 | Proofs are about MIR. The backend theorem carries them to the executable **only without foreign code**. | The verified core and its drivers stay pure Rattle. The C export layer is a separate, unverified binary. |
 | `os::linux` already wraps `socket`, `bind`, `sendto`, `recvfrom`, `ioctl`, `epoll_*` and `poll`. It **lacks `mmap` and `io_uring`.** | TAP and `AF_PACKET` work today. Kernel-bypass fast paths (AF_XDP, `PACKET_MMAP`) need `mmap`, which means either a foreign-function axiom or adding the wrapper to Rattle's generated syscall table. |
-| `Simd<T, N>` lanes need no proofs, and `asm fn` is verified against its contract. | Checksums and copies can be vectorised without giving up the proof. |
+| `Simd<T, N>` lanes need no proofs, and `asm fn` is verified against its contract. | SIMD by hand is there if we need it. The checksum didn't: at O3 its plain loop is as fast as our SIMD version was. |
 | The `zlib` example proves an optimised implementation equal to a ~500-line reference twin. | We use the same pattern: **a reference spec, then a fast implementation proved equal to it**. |
 | There is no package manager, the build uses Bazel, and Anthropic publishes no compiler binary. | Our fork's CI bootstraps the compiler (4 h on a standard GitHub runner) and publishes it as a release. |
 | The proofs trust Rattle's models of x86 and of Linux 6.18. | We test on Linux 6.18 or later and document this in our threat model. |
@@ -32,7 +33,7 @@ Facts from the Rattle repo (December 2026 research preview) that shape this plan
             │            (tx batch, events); fixed pools; timers     │ on the hot path
             │  ├ tcp/    state machine, reassembly, retransmit, RTO, │
             │  │         congestion control (NewReno, then CUBIC)    │
-            │  ├ udp/ icmp/ arp/ ipv4/                               │
+            │  ├ udp/ icmp/ arp/ ipv4/ icmpv6/ (NDP) ipv6/            │
             │  └ wire/   zero-copy parse/emit views over &[u8]       │
             ├───────────────────────────────────────────────────────┤
             │ spec/      slow reference twins + AnTT specs from RFCs │ the source of truth
@@ -58,7 +59,7 @@ Proofs only mean something if the spec is right, so specs stay small, follow the
 |---|---|---|
 | P1 | Every parser is total and never panics, for every input. Every out-of-range access is ruled out. | `wire/` (mostly from borrow checking and bounds obligations) |
 | P2 | `parse(emit(h)) == h`, and `emit` produces canonical bytes. Parsing rejects exactly what the spec rejects. | `wire/` against `spec/wire` |
-| P3 | The fast checksum (SIMD or `asm fn`) equals the RFC 1071 reference, including incremental update (RFC 1624). | `wire/checksum` |
+| P3 | The fast checksum equals the RFC 1071 reference, including incremental update (RFC 1624). | `wire/checksum` |
 | P4 | Sequence-number arithmetic modulo 2³² is correct (RFC 9293 §3.4 comparisons). | `tcp/seq` |
 | P5 | The TCP engine **refines** the RFC 9293 event-processing spec: every transition the fast engine makes is one the spec allows. | `tcp/` against `spec/tcp` |
 | P6 | **Stream safety:** bytes delivered to the application are exactly a prefix of the peer's in-order stream. No duplication, no reordering, no gaps. | `tcp/` and `api/` |
@@ -75,12 +76,12 @@ Each milestone ends with green proofs **and** green interop tests.
 | M | Deliverable | Done when |
 |---|---|---|
 | **M0** | Toolchain and repo: pinned Rattle, Bazel module, CI, a "hello" crate proved and run, a TAP test harness using Linux network namespaces | `bazel test //...` passes in CI |
-| **M1** | `spec/wire` plus `wire/`: Ethernet II, ARP, IPv4 (options parsed but not acted on), ICMP echo, UDP, the TCP header and options (MSS, window scale, SACK-permitted, timestamps), checksum | P1–P3 proved. Round-trips over a pcap corpus pass. Fuzzed differentially against smoltcp's parsers. |
-| **M2** | `core/` with ARP and ICMP, plus the TAP driver | `ping` from the Linux host to our stack succeeds |
+| **M1** | `spec/wire` plus `wire/`: Ethernet II, ARP, IPv4 (options parsed but not acted on), IPv6 (the fixed header; extension headers not walked), ICMP and ICMPv6 echo, neighbor discovery (RFC 4861), UDP, the TCP header and options (MSS, window scale, SACK-permitted, timestamps), checksum | P1–P3 proved. Round-trips over a pcap corpus pass. Fuzzed differentially against smoltcp's parsers. |
+| **M2** | `core/` with ARP and ICMP, neighbor discovery and ICMPv6, plus the TAP driver | `ping` from the Linux host to our stack succeeds over IPv4 and IPv6 |
 | **M3** | UDP and `api::UdpSocket` | A UDP echo server answers `nc -u`. P8 proved. |
 | **M4** | TCP part 1: `spec/tcp` (the RFC 9293 state machine), handshake, data transfer, FIN/RST, retransmission, RTO (RFC 6298) | `curl` gets a page from our HTTP demo. packetdrill basics pass. P4–P7 proved. |
 | **M5** | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
-| **M6** | Performance: SIMD checksum, `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
+| **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
 
 ## 5. Test strategy
@@ -111,3 +112,53 @@ Proofs cover the implementation against the spec. Tests cover the spec against r
 | `mmap` is missing, which blocks AF_XDP | Phase 1 uses TAP and AF_PACKET. Phase 2 either adds `mmap` to Rattle's generated syscall wrappers in our pinned fork, or uses one documented foreign axiom. |
 | A spec bug means we prove the wrong thing | Specs are written straight from the RFCs, kept short, reviewed line by line, and tested against real traffic (§5.2). |
 | Licensing | rattle-network is MIT. Rattle (a build dependency, and its std is linked in) is Apache-2.0, which is compatible. smoltcp (0BSD) and packetdrill are used only as test tools. `compare/` copies one private smoltcp function in order to time it. |
+
+## 7. Design: the TCP state machine (M4)
+
+Its first module, `tcp/src/seq.rt`, is written and proved, and the rest is not started. The wire formats that it needs
+are done: the TCP header with its options, and the checksum over an IPv4 or IPv6 pseudo-header.
+
+**IP versions.** The state machine never looks at an address. It gets segments that `wire::tcp::parse` accepted, and
+connections are found by a key that holds `pseudo::Addresses` and the ports. IPv4 and IPv6 differ in that key, in the
+checksum, and in the MSS (RFC 9293, 3.7.1).
+
+**One pure step.** `step(connection, event, now) -> (connection, actions)`, where an event is a segment, a call by the
+application (open, send, receive, close, abort) or a timer. The actions are at most a fixed number of segments to
+send, bytes to deliver, and timers to set. It does no IO, and gets the time and the initial sequence number as arguments.
+
+**States.** The eleven of RFC 9293, 3.3.2: LISTEN, SYN-SENT, SYN-RECEIVED, ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2,
+CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT, and CLOSED, which is the free slot. LISTEN is a type of its own, since it
+has no peer and no sequence numbers. The others share one record: SND.UNA, SND.NXT, SND.WND, SND.WL1, SND.WL2, ISS,
+RCV.NXT, RCV.WND, IRS and what the options agreed on.
+
+**Modules**, all in the crate `tcp/`, with one spec file each.
+
+| Module | What it has | What gets proved |
+|---|---|---|
+| `seq` (done) | `is_acceptable`, `part` (what a receiver takes of a segment's text) and `acked` (what an ACK newly covers) | P4: for positions in the unbounded stream that are at most 2^31 apart, and at most 2^32 in flight. `is_acceptable` is the table of 3.10.7.4 |
+| `state` | The step for segments: RST, SYN, ACK and FIN, with the challenge ACKs of RFC 5961 | P5: each step is one that the spec's relation allows. No state is left by an edge that 3.3.2 lacks, but for resets |
+| `send` | The send buffer, what to send next, and what an ACK frees, by `seq::acked` | SND.UNA ≤ SND.NXT, both inside the buffer. Every segment carries the application's bytes for its sequence numbers |
+| `receive` | The receive buffer and reassembly, with a fixed number of gaps. `seq::part` says what to copy and where | P6: what the application gets is a prefix of the peer's stream. P7: nothing is stored beyond the window |
+| `timer` | RTO (RFC 6298), zero-window probes, TIME-WAIT | P9: while data is unacknowledged a timer is set, and the RTO stays between its bounds |
+| `congestion` | NewReno (M5) | Only that it never widens what the peer's window allows |
+| `step` | The step itself, which calls the others | The invariant that joins them holds after every step |
+
+**The spec.** `tcp/specs` has a relation for the step, since the RFC leaves choices open (when to acknowledge, how much to send). It
+follows 3.10 section by section, so that it can be read next to the RFC, and works on the unbounded stream and
+positions in ℕ, as `tcp/specs/Seq.antt` does. An invariant ties each 32-bit field to its position. The wrap-around is
+then only in `seq` and in that invariant.
+
+**P6 has two halves.** The first is for one endpoint: if the segments that it accepts carry bytes of one stream, it
+delivers a prefix of that stream. The second joins two endpoints and a network that may lose, repeat, reorder and
+delay segments. It needs an assumption, which goes into its statement: no segment lives longer than it takes the
+sequence numbers to come around (RFC 9293, 3.4.3; RFC 7323's PAWS makes that realistic at high speeds).
+
+**Order.** `receive`, `send`, `state`, `timer`, and then `step`. The first two are functions with contracts like those
+of `wire/` and need no state machine. Each is also tested against smoltcp's
+scenarios (§5.7) before the next starts.
+
+**Decided by the wire layer already.** Malformed options reach the state machine as `options: None`, and it resets
+the connection (MUST-7). It ignores MSS, window scale and SACK-permitted without SYN, and caps a window scale at 14.
+
+**Open.** Whether to carry data on a SYN, how many gaps `receive` keeps (smoltcp keeps four), and whether URG is given
+to the application or, as in smoltcp, ignored.
