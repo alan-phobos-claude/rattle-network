@@ -5,23 +5,32 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.wire.crate.given use checksum-sum-given
-from Rattle.wire.specs.Lemmas.Checksum use norm, word_sum
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌≤◌
+from Rattle.wire.crate.given use checksum-plain_sum-given, checksum-sum-given
+from Rattle.wire.specs.Lemmas.Checksum use little_sum, norm, word_sum
+from Rattle.wire.specs.Lemmas.Lanes use total
 from native.List use length
 from std.List use List
 from std.Path use ◌≡◌
 
--- The total and what is left have the norm of the whole. Each byte so far added less than 2 ^ 30 to the total.
-abbrev pub SumSoFar : (bytes rest : List ℕ) (total : ℕ) → Type 0
-SumSoFar bytes rest total =
-    (norm (total + word_sum rest) ≡ norm (word_sum bytes))
+-- The total and what is left have the norm of the whole. Each byte so far added at most 2 ^ 30 to the total.
+abbrev pub SumSoFar : (sum : List ℕ → ℕ) (bytes rest : List ℕ) (total : ℕ) → Type 0
+SumSoFar sum bytes rest total =
+    (norm (total + sum rest) ≡ norm (sum bytes))
     × (total + length rest * 1073741824 ≤ length bytes * 1073741824)
 
 abbrev pub checksum-sum {𝓁} : checksum-sum-given {𝓁, _}
 checksum-sum = record {
-  wide = λ now. SumSoFar now.bytes.now now.rest.now now.total;
-  wide-measure = λ now. length now.rest;
-  narrow = λ now. SumSoFar now.bytes.now now.rest.now now.total × (length now.rest.now < 8);
-  narrow-measure = λ now. length now.rest;
+  blocks = λ now. SumSoFar little_sum now.bytes.now now.rest.now (total now.even + total now.odd);
+  blocks-measure = λ now. length now.rest;
+  words = λ now. SumSoFar little_sum now.bytes.now now.rest.now now.total;
+  words-measure = λ now. length now.rest;
+  pairs = λ now. SumSoFar little_sum now.bytes.now now.rest.now now.total;
+  pairs-measure = λ now. length now.rest;
+}
+
+abbrev pub checksum-plain_sum {𝓁} : checksum-plain_sum-given {𝓁, _}
+checksum-plain_sum = record {
+  pairs = λ now. SumSoFar word_sum now.bytes.now now.rest.now now.total;
+  pairs-measure = λ now. length now.rest;
 }

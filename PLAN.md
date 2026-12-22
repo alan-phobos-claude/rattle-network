@@ -18,7 +18,7 @@ Facts from the Rattle repo (December 2026 research preview) that shape this plan
 | `os::linux` already wraps `socket`, `bind`, `sendto`, `recvfrom`, `ioctl`, `epoll_*` and `poll`. It **lacks `mmap` and `io_uring`.** | TAP and `AF_PACKET` work today. Kernel-bypass fast paths (AF_XDP, `PACKET_MMAP`) need `mmap`, which means either a foreign-function axiom or adding the wrapper to Rattle's generated syscall table. |
 | `Simd<T, N>` lanes need no proofs, and `asm fn` is verified against its contract. | Checksums and copies can be vectorised without giving up the proof. |
 | The `zlib` example proves an optimised implementation equal to a ~500-line reference twin. | We use the same pattern: **a reference spec, then a fast implementation proved equal to it**. |
-| There is no package manager, the build uses Bazel, and bootstrapping the compiler takes 4–6 h and **32 GiB of RAM**. | We pin a Rattle commit as a Bazel dependency. We need a ≥32 GiB build machine once, then cache the `rattle` binary (see §6). |
+| There is no package manager, the build uses Bazel, and Anthropic publishes no compiler binary. | Our fork's CI bootstraps the compiler (4 h on a standard GitHub runner) and publishes it as a release. |
 | The proofs trust Rattle's models of x86 and of Linux 6.18. | We test on Linux 6.18 or later and document this in our threat model. |
 
 ## 2. Architecture
@@ -95,16 +95,19 @@ Proofs cover the implementation against the spec. Tests cover the spec against r
    duplication and delay.
 4. **packetdrill (GPL-2, run as an external tool only):** scripted TCP edge cases, using scripts we write ourselves.
 5. **Differential fuzzing against smoltcp (0BSD):** feed both the same frames and compare the parse results and responses.
-6. **Benchmarks:** a repeatable `bench/` harness (pps, Gbit/s, p50/p99 latency, CPU per packet)
-   against smoltcp and Linux, tracked per commit.
+6. **Benchmarks:** `tools/compare.sh` times each layer against smoltcp now. Once there is TCP, port smoltcp's
+   `examples/loopback_benchmark.rs` (15 Gbit/s for smoltcp on the development container) and its throughput
+   example over TAP, then add packets per second, p50/p99 latency and CPU per packet, against Linux too.
+7. **smoltcp's own tests:** its 697 tests call its Rust API, so they can't run on ours. Port the scenarios worth
+   having, mainly the 204 in `socket/tcp.rs`, and `tests/netsim.rs` (loss and delay). Its fuzz corpus is in use.
 
 ## 6. Risks and open questions
 
 | Risk | Mitigation |
 |---|---|
-| **The bootstrap needs 32 GiB of RAM; the current cloud container has 15 GiB.** | Bootstrap once on a ≥32 GiB machine (yours, or a bigger CI runner), publish `build/rattle` as a CI artifact or cache, and pin it by SHA-256. Daily work after that needs about 16 GiB. |
+| Solved: bootstrapping the compiler | The fork's CI built it in 4 h, and its last two stages matched byte for byte. Rebuild only when we change the pinned commit. |
 | Rattle is unmaintained, with known holes in the front end and AnTT | Pin one commit and keep the stack's specs small and reviewable. Keep a "known Rattle issues" list. Interop tests guard against miscompilation. |
 | Proof effort for TCP is large | Prove P1–P4 first (cheap, high value). Develop TCP in the Rust dialect, which gets automatic safety proofs, and then tighten it to full contracts module by module. |
 | `mmap` is missing, which blocks AF_XDP | Phase 1 uses TAP and AF_PACKET. Phase 2 either adds `mmap` to Rattle's generated syscall wrappers in our pinned fork, or uses one documented foreign axiom. |
 | A spec bug means we prove the wrong thing | Specs are written straight from the RFCs, kept short, reviewed line by line, and tested against real traffic (§5.2). |
-| Licensing | rattle-network is MIT. Rattle (a build dependency, and its std is linked in) is Apache-2.0, which is compatible. smoltcp and packetdrill are used only as external test tools, never vendored. |
+| Licensing | rattle-network is MIT. Rattle (a build dependency, and its std is linked in) is Apache-2.0, which is compatible. smoltcp (0BSD) and packetdrill are used only as test tools. `compare/` copies one private smoltcp function in order to time it. |

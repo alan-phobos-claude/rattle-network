@@ -4,6 +4,7 @@
 
 module(name = "rattle_network")
 
+bazel_dep(name = "rules_cc", version = "0.2.18")
 bazel_dep(name = "rattle")
 local_path_override(
     module_name = "rattle",

@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: MIT
+
+load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_join", "rattle_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+rattle_library(
+    name = "rattle",
+    cc_deps = [],
+    proved = False,
+    deps = [
+        "//wire",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_exports(
+    name = "exports",
+    crate = ":rattle",
+)
+
+cc_binary(
+    name = "image",
+    linkshared = True,
+    tags = ["manual"],
+    deps = [":exports"],
+)
+
+# The shared object that `compare` loads.
+rattle_join(
+    name = "wire_so",
+    crate = ":rattle",
+    image = ":image",
+    o3 = True,
+    whole_program = True,
+)

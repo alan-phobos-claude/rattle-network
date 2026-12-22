@@ -6,6 +6,7 @@
 -- The two meet in `norm`, the value that a plain sum folds to.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian
 from Rattle.wire.specs.Checksum use checksum, ones_add, ones_sum
 from native.List use length
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -180,3 +181,61 @@ ones_sum-swapped bytes h =
     ∙ sym (ap norm (little-big bytes) ∙ norm-same (word_sum bytes) (odd_bytes bytes) (none_odd bytes))
     ∙ sym (norm-times (little_sum bytes))
     ∙ sym (norm-swap (norm (little_sum bytes)) (norm-bound (little_sum bytes)))
+
+-- ---- 32-bit words
+
+-- The plain sum of the little-endian 32-bit words, and of what is left as 16-bit ones.
+abbrev pub little_sum32 : List ℕ → ℕ
+little_sum32 [] = 0
+little_sum32 (a ∷ []) = a
+little_sum32 (a ∷ b ∷ []) = a + b * 256
+little_sum32 (a ∷ b ∷ c ∷ []) = a + b * 256 + c
+little_sum32 (a ∷ b ∷ c ∷ d ∷ rest) = a + b * 256 + c * 65536 + d * 16777216 + little_sum32 rest
+
+-- The sum of the upper halves of the 32-bit words.
+uppers : List ℕ → ℕ
+uppers [] = 0
+uppers (_ ∷ []) = 0
+uppers (_ ∷ _ ∷ []) = 0
+uppers (_ ∷ _ ∷ _ ∷ []) = 0
+uppers (_ ∷ _ ∷ c ∷ d ∷ rest) = c + d * 256 + uppers rest
+
+wide-narrow : (bytes : List ℕ) → little_sum32 bytes ≡ little_sum bytes + 65535 * uppers bytes
+unfolding uppers
+wide-narrow [] = refl
+wide-narrow (_ ∷ []) = omega
+wide-narrow (_ ∷ _ ∷ []) = omega
+wide-narrow (_ ∷ _ ∷ _ ∷ []) = omega
+wide-narrow (_ ∷ _ ∷ _ ∷ _ ∷ rest) = omega (wide-narrow rest)
+
+uppers-le : (bytes : List ℕ) → uppers bytes ≤ little_sum bytes
+unfolding uppers
+uppers-le [] = omega
+uppers-le (_ ∷ []) = omega
+uppers-le (_ ∷ _ ∷ []) = omega
+uppers-le (_ ∷ _ ∷ _ ∷ []) = omega
+uppers-le (_ ∷ _ ∷ _ ∷ _ ∷ rest) = omega (uppers-le rest)
+
+pub little_sum-append : (front back : List ℕ) → length front % 2 ≡ 0
+    → little_sum (front ++ back) ≡ little_sum front + little_sum back
+little_sum-append [] back _ = omega
+little_sum-append (_ ∷ []) back h = absurd (omega h)
+little_sum-append (low ∷ high ∷ front) back h = omega (little_sum-append front back (omega h))
+
+-- The step of a loop that moves a part of what is left into its total, as 32-bit words.
+pub words-step : (total : ℕ) (front back : List ℕ) → length front % 2 ≡ 0
+    → norm (total + little_sum32 front + little_sum back) ≡ norm (total + little_sum (front ++ back))
+words-step total front back even =
+    let whole : total + little_sum32 front + little_sum back
+        ≡ total + little_sum (front ++ back) + 65535 * uppers front =
+      omega (wide-narrow front, little_sum-append front back even) in
+    ap norm whole
+    ∙ norm-same _ (uppers front) (λ none. omega (none, uppers-le front, little_sum-append front back even))
+
+-- One 64-bit word, as `sum` adds it when what is left is too short for a block.
+pub word-step : (total w : ℕ) (rest : List ℕ) → w < 18446744073709551616
+    → norm (total + (w % 4294967296 + w / 4294967296) + little_sum rest)
+      ≡ norm (total + little_sum (little_endian 8 w ++ rest))
+word-step total w rest h =
+    ap (λ s. norm (total + s + little_sum rest)) (let e : w % 4294967296 + w / 4294967296 ≡ little_sum32 (little_endian 8 w) = omega in e)
+    ∙ words-step total (little_endian 8 w) rest refl

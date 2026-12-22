@@ -6,6 +6,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.wire.specs.Lemmas.Checksum use norm-bound, ones_sum-bound, ones_sum-norm, wide-step
+from Rattle.wire.specs.Lemmas.Checksum use norm-bound, ones_sum-norm, ones_sum-swapped, word-step
+from Rattle.wire.specs.Lemmas.Lanes use added, block-step, reduced
 
-pub ruleset default_tactic = (auto, norm-bound, ones_sum-bound, ones_sum-norm, wide-step)
+pub ruleset default_tactic = (auto, norm-bound, ones_sum-norm, ones_sum-swapped, word-step, added, block-step, reduced)

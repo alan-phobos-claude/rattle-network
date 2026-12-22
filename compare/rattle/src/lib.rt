@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: MIT
+
+//! The wire crate for `compare`, by C's calling convention. It is unproved, since foreign code calls it.
+
+use core::slice::from_raw_parts;
+use wire::checksum;
+use wire::ipv4::{self, Header};
+
+/// For timing what a call into Rattle costs by itself.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_nothing(_start: *const u8, _len: usize) -> u16 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_sum(start: *const u8, len: usize) -> u16 {
+    checksum::sum(unsafe { from_raw_parts(start, len) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_plain_sum(start: *const u8, len: usize) -> u16 {
+    checksum::plain_sum(unsafe { from_raw_parts(start, len) })
+}
+
+/// Writes the header's fields in their order.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_parse(start: *const u8, len: usize, fields: *mut [u32; 11]) -> bool {
+    match ipv4::parse(unsafe { from_raw_parts(start, len) }) {
+        None => false,
+        Some(h) => {
+            unsafe {
+                *fields = [
+                    h.header_len as u32,
+                    h.traffic_class as u32,
+                    h.total_len as u32,
+                    h.identification as u32,
+                    h.dont_fragment as u32,
+                    h.more_fragments as u32,
+                    h.fragment_offset as u32,
+                    h.ttl as u32,
+                    h.protocol as u32,
+                    h.source,
+                    h.destination,
+                ];
+            }
+            true
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_emit(fields: *const [u32; 11], header: *mut [u8; 20]) {
+    let f = unsafe { *fields };
+    let h = Header {
+        header_len: f[0] as u8,
+        traffic_class: f[1] as u8,
+        total_len: f[2] as u16,
+        identification: f[3] as u16,
+        dont_fragment: f[4] != 0,
+        more_fragments: f[5] != 0,
+        fragment_offset: f[6] as u16,
+        ttl: f[7] as u8,
+        protocol: f[8] as u8,
+        source: f[9],
+        destination: f[10],
+    };
+    unsafe { *header = ipv4::emit(&h) };
+}

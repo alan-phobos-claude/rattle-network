@@ -5,4 +5,19 @@ A formally verified, high-performance IPv4 TCP/UDP network stack written in
 
 Status: drafting the first crate, [`wire`](wire/README.md). See [PLAN.md](PLAN.md) for the rest.
 
+## Building
+
+You need x86-64 Linux with AVX2, 16 GiB of memory, gcc, rustup, and
+[Bazelisk](https://bazel.build/install/bazelisk) installed as `bazel`. Clone
+[our fork of Rattle](https://github.com/roflcopterpanda/rattle) beside this repository, download `rattle` from its
+[releases](https://github.com/roflcopterpanda/rattle/releases), check its SHA-256, and put it at
+`../rattle/rattle/build/rattle`, executable. Then:
+
+```sh
+bazel build --output_groups=code //wire   # compile without proving
+bazel build //wire                        # prove; the first run also checks Rattle's library
+tools/check-specs.sh                      # only the specs and lemmas, with AnTT (`cargo build` in ../rattle/antt)
+tools/compare.sh                          # test and time against smoltcp
+```
+
 License: MIT.
