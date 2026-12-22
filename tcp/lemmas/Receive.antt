@@ -335,6 +335,7 @@ consumes size r count sound some = record
       }
   ; len = refl
   ; next = refl
+  ; runs = refl
   ; edge = omega (sound.fits, some)
   ; holds = λ stream read ring size-is holds.
       let moved : (n : ℕ) → count + n < size → byte ring (wrap size (r.start + count) + n) ≡ byte ring (r.start + count + n) =
@@ -383,6 +384,7 @@ consumes-all size r count sound all no-runs = record
       }
   ; len = refl
   ; next = refl
+  ; runs = refl
   ; edge = omega (sound.fits, all)
   ; holds = λ stream read ring size-is holds. record
       { next = holds.next ∙ ap (λ n. n % 4294967296) (let e : read + r.len ≡ read + count + (r.len - count) = omega all in e)

@@ -158,6 +158,7 @@ pub record Consumes (size : ℕ) (old new : Receive) (count : ℕ) : Type 0 wher
   pub sound : Sound size new
   pub len : new.len ≡ old.len - count
   pub next : new.next ≡ old.next
+  pub runs : new.runs ≡ old.runs
   pub edge : window_end size new ≡ window_end size old + count
   pub holds : (stream : ℕ → ℕ) (read : ℕ) (ring : List ℕ) → length ring ≡ size
       → Holds stream read old ring → Holds stream (read + count) new ring

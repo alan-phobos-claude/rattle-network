@@ -77,6 +77,8 @@ pub record Sound (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (t : Tcb)
   -- The FIN is behind all text.
   pub last : t.fin_sent ≡ true → e.send.sent ≡ e.send.len
   pub receive : IsSoundReceive incoming e.receive
+  -- Nothing comes before the peer's SYN.
+  pub early : t.state ≡ SynSent → e.receive.len ≡ 0
   -- The window is never more than what is free. It is less by at most what a header can't say, and the FIN.
   pub room : t.rcv_wnd + e.receive.len ≤ incoming
   pub wide : incoming ≤ t.rcv_wnd + e.receive.len + 16385

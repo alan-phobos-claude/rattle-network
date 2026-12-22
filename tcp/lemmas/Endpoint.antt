@@ -3,20 +3,21 @@
 -- What the steps inside of endpoint.rt promise each other, and what follows from the state machine's rules for them.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from RattleGenerated.Prelude use Err, Ok, ◌≢◌, ◌⊎◌
 from Rattle.tcp.specs.Congestion use Sound as IsSoundCongestion
 from Rattle.tcp.specs.Endpoint use
-    Begins, IsSize, Offers, Sending, Sound, Speaks, Tells, header_len, is_waiting, text_at, window_of
+    Begins, IsSize, Offers, Reads, Sending, Sound, Speaks, Tells, header_len, is_waiting, text_at, window_of
 from Rattle.tcp.specs.Seq use min
-from Rattle.tcp.specs.Receive use Puts, Starts as StartsReceive
+from Rattle.tcp.specs.Receive use Consumes, Puts, Starts as StartsReceive, Within
 from Rattle.tcp.specs.Send use Frees as FreesSend
-from Rattle.tcp.specs.State use Becomes, Fills, Is, Tcb, is_some, is_time_wait, largest_window, max, one
+from Rattle.tcp.specs.State use Becomes, Fills, Frees, Is, Listens, Synchronized, Tcb, accepts, is_some, is_time_wait, largest_window, max, one, opened
+from Rattle.tcp.specs.State use Segment as Arrival
 from Rattle.tcp.specs.Timer use Needs, answered
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
 from Rattle.tcp.types use
     Closed, Loss, Open, SynReceived, SynSent,
     congestion-Congestion as Congestion, endpoint-Config as Config, endpoint-Endpoint as Endpoint,
-    endpoint-Segment as Segment, seq-Part as Part, state-Connection as Connection
+    endpoint-Segment as Segment, endpoint-Stamps as Stamps, receive-Receive as Receive, receive-Run as Run, seq-Part as Part, state-Connection as Connection, state-Terms as Terms
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List
 from std.Option use Option, none, some
@@ -214,3 +215,115 @@ window-is room promised step wanted units more value p fits from unit is rounds 
     (grind only (below, down, up, same, fits, from, rounds)
     , grind only (below, down, up, same, fits, from, rounds, says.1, all)
     , grind only (below, down, up, same, fits, from, rounds))
+
+-- ---- What the user does
+
+-- The endpoint with another connection and receive buffer.
+abbrev pub with_received : Endpoint → Connection → Receive → Endpoint
+with_received e c r = record {
+  connection = c; send = e.send; receive = r; congestion = e.congestion; timer = e.timer; edge = e.edge; answer = e.answer;
+  resend = e.resend; stamps = e.stamps;
+}
+
+-- Every position stays but RCV.NXT, RCV.WND and SND.WL1.
+abbrev pub SameText : Tcb → Tcb → Type 0
+SameText t t' = (t'.iss ≡ t.iss) × (t'.una ≡ t.una) × (t'.nxt ≡ t.nxt) × (t'.fin_sent ≡ t.fin_sent)
+
+pub same-text : (t t' : Tcb) → SameText t t' → text_at t' ≡ text_at t
+same-text t t' same = grind only (same)
+
+within-more : (small large : ℕ) (runs : List Run) → Within small runs → small ≤ large → Within large runs
+within-more small large runs within more k low busy =
+  let is = within k low busy in
+  (is.0, omega (is.1, more))
+
+pub consumed-sound : (c : Config) (incoming outgoing : ℕ) (e : Endpoint) (d : Connection) (r : Receive) (count : ℕ) (t t' : Tcb)
+    → Sound c incoming outgoing e t → Consumes incoming e.receive r count → count ≤ e.receive.len
+    → Is d t' → Frees count t t' → Sound c incoming outgoing (with_received e d r) t'
+consumed-sound c incoming outgoing e d r count t t' s took few is does =
+  let len : (r.len ≡ e.receive.len - count) × (t'.rcv_wnd ≡ min (t.rcv_wnd + count) largest_window) = (took.len, grind only (does)) in
+  let valid = s.is.valid.windows in
+  record {
+    is = is;
+    send = s.send;
+    sent = grind only (s.sent, does);
+    last = grind only (s.last, does);
+    receive = took.sound;
+    early = grind only (s.early, does, len);
+    room = grind only (s.room, len, few);
+    wide = grind only (s.wide, s.receive.small, len, few, valid);
+    waiting = rw took.runs (within-more t.rcv_wnd t'.rcv_wnd e.receive.runs s.waiting (grind only (len, valid)));
+    congestion = s.congestion;
+    mss = grind only (s.mss, does);
+    recover = grind only (s.recover, does);
+    opening = grind only (s.opening, does);
+    timer = s.timer;
+    stamps = grind only (s.stamps, does);
+  }
+
+pub consumed : (incoming : ℕ) (e : Endpoint) (d : Connection) (r : Receive) (count : ℕ)
+    → Consumes incoming e.receive r count → count ≤ e.receive.len → Becomes e.connection d (Frees count)
+    → Reads incoming e (with_received e d r) count
+consumed incoming e d r count took few becomes = record {
+  sound = λ c outgoing t s.
+    let after = becomes t s.is in
+    (after.0, consumed-sound c incoming outgoing e d r count t after.0 s took few after.1 after.2, after.2,
+      λ stream read ring size follows. record {
+        holds = took.holds stream read ring size follows.holds;
+        next = grind only (follows.next, after.2, took.len, few);
+      });
+  ours = refl;
+}
+
+-- ---- New connections
+
+-- A position for an initial sequence number.
+pub at-number : (n : ℕ) → n < 4294967296 → (at : ℕ) × (2147483648 ≤ at) × (at % 4294967296 ≡ n)
+at-number n small = (n + 4294967296, omega, omega small)
+
+pub record Heard (window iss : ℕ) (terms : Terms) (c : Connection) (at : ℕ) (g : Arrival) : Type 0 where
+  pub tcb : Tcb
+  pub is : Is c tcb
+  pub flags : (g.syn ≡ true) × (g.has_ack ≡ false) × (g.rst ≡ false)
+  pub fresh : (at % 4294967296 ≡ iss) → IsFresh iss window tcb
+  pub state : tcb.state ≡ SynReceived
+  pub numbers : (tcb.iss ≡ at) × (tcb.rcv ≡ g.seq + 1)
+
+pub heard : (window iss : ℕ) (terms : Terms) (c : Connection) (at : ℕ) (g : Arrival) → Listens window terms at g (Ok c)
+    → Heard window iss terms c at g
+heard window iss terms c at g (accepts options t no_flags is_syn good is does) = record {
+  tcb = t;
+  is = is;
+  flags = grind only (no_flags, is_syn);
+  fresh = λ number. record {
+    state = grind only (does.state, no_flags);
+    sent = grind only (does.una, does.same, no_flags, number);
+    received = grind only (does.same);
+  };
+  state = grind only (does.state, no_flags);
+  numbers = grind only (does.received, does.same);
+}
+
+-- The peer's first timestamp changes nothing else.
+abbrev pub with_stamps : Endpoint → Stamps → Endpoint
+with_stamps e stamps = record {
+  connection = e.connection; send = e.send; receive = e.receive; congestion = e.congestion; timer = e.timer; edge = e.edge;
+  answer = e.answer; resend = e.resend; stamps = stamps;
+}
+
+pub stamped : (c : Config) (incoming : ℕ) (e : Endpoint) (stamps : Stamps) (t : Tcb) → Begins c incoming e t
+    → (stamps.is_on ≡ true → t.terms.timestamps ≡ true) → Begins c incoming (with_stamps e stamps) t
+stamped c incoming e stamps t begins may = record {
+  sound = λ outgoing size.
+    let s = begins.sound outgoing size in
+    record {
+      is = s.is; send = s.send; sent = s.sent; last = s.last; receive = s.receive; early = s.early; room = s.room;
+      wide = s.wide; waiting = s.waiting; congestion = s.congestion; mss = s.mss; recover = s.recover;
+      opening = s.opening; timer = s.timer; stamps = may;
+    };
+  iss = begins.iss;
+  ours = begins.ours;
+  theirs = λ state stream ring.
+    let follows = begins.theirs state stream ring in
+    record { holds = follows.holds; next = follows.next };
+}
