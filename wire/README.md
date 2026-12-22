@@ -29,7 +29,7 @@ About the code, for every input that meets its `requires`:
   which is neither copied nor changed.
 - None of them panics, overflows or reads out of bounds.
 
-This is as good as the specs are right, and rests on Rattle's [trusted base](https://github.com/roflcopterpanda/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
+This is as good as the specs are right, and rests on Rattle's [trusted base](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
 `compare/rattle` isn't proved, since foreign code calls it, and no theorem covers such a program.
 `compare/timing` is proved.
 

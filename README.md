@@ -3,16 +3,26 @@
 A formally verified, high-performance TCP/UDP network stack for IPv4 and IPv6, written in
 [Rattle](https://github.com/anthropics/rattle).
 
-Status: the first crate, [`wire`](wire/README.md), has proved IPv4, IPv6, UDP and TCP headers and their checksums. `tcp` has begun
-with sequence numbers. See [PLAN.md](PLAN.md) for the rest.
+Status: the first crate, [`wire`](wire/README.md), has proved IPv4, IPv6, UDP and TCP headers and their checksums.
+`tcp` has proved sequence numbers and send and receive buffers so far. See [PLAN.md](PLAN.md) for the rest.
 
 ## Building
 
 You need x86-64 Linux with AVX2, 16 GiB of memory, gcc, rustup, and
 [Bazelisk](https://bazel.build/install/bazelisk) installed as `bazel`. Clone
-[our fork of Rattle](https://github.com/roflcopterpanda/rattle) beside this repository, download `rattle` from its
-[releases](https://github.com/roflcopterpanda/rattle/releases), check its SHA-256, and put it at
-`../rattle/rattle/build/rattle`, executable. Then:
+[Rattle](https://github.com/anthropics/rattle) beside this repository. Its compiler has to be at
+`../rattle/rattle/build/rattle`, and there are two ways to get it:
+
+- **Build it** with Rattle's own [`bootstrap.sh`](https://github.com/anthropics/rattle/blob/main/rattle/README.md#bootstrapping),
+  which takes hours.
+- **Download it.** Anthropic publishes no binary, so for convenience
+  [our fork's releases](https://github.com/roflcopterpanda/rattle/releases) have one that GitHub Actions built from the
+  same source. Check its SHA-256 and make it executable. Rattle's source has to be the version that it was built
+  from, which is upstream's commit `3237c1496` for `rattle-44b6804acce5-run2`.
+
+Nothing here depends on the fork otherwise: it changes none of Rattle, and only adds the jobs that build the compiler.
+
+Then:
 
 ```sh
 bazel build --output_groups=code //wire   # compile without proving
