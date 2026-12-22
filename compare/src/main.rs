@@ -184,13 +184,13 @@ fn test() {
         packet[10..12].fill(0);
         let sum = !by_definition(&packet[..header_len]);
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
-        // Half of them get a random byte, and some are cut short.
-        let at = random.below(packet.len());
-        if round % 2 == 0 {
-            packet[at] = random.next() as u8;
-        }
+        // Cut some packets short before choosing a byte to change.
         if round % 7 == 0 {
-            packet.truncate(at);
+            packet.truncate(random.below(packet.len()));
+        }
+        if round % 2 == 0 && !packet.is_empty() {
+            let at = random.below(packet.len());
+            packet[at] ^= 1 + random.below(255) as u8;
         }
         if same_header(&ours, &packet) { read += 1 } else { refused += 1 }
     }
