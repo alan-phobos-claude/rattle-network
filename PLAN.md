@@ -7,6 +7,19 @@ A formally verified, high-performance TCP/UDP stack for IPv4 and IPv6 written in
 - **Built for throughput:** zero-copy, batched, allocation-free on the hot path, and written in loops
   that the compiler vectorizes.
 
+## Status
+
+As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, with no axioms or unproved parts.
+
+| Part | State |
+|---|---|
+| `wire/`: checksum, IPv4, IPv6, UDP and TCP headers | Proved, and tested against smoltcp 0.14.0 |
+| `tcp/`: sequence numbers, send buffer, receive buffer with reassembly | Proved, and tested against smoltcp 0.14.0 |
+| `tcp/`: connection states | In progress |
+| `tcp/`: timers and retransmission, congestion control, the step that joins it all | Not started |
+| UDP sockets, ARP, ICMP, neighbor discovery, Ethernet, the interface, drivers | Not started |
+| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Can't be measured before there is a whole stack. `compare/stack` has smoltcp's side |
+
 ## 1. What Rattle gives us, and what it doesn't
 
 Facts from the Rattle repo (December 2026 research preview) that shape this plan:
@@ -25,23 +38,17 @@ Facts from the Rattle repo (December 2026 research preview) that shape this plan
 ## 2. Architecture
 
 ```
-            ┌───────────────────────────────────────────────────────┐
-  apps ───▶ │ api/       sockets-like API (TcpSocket, UdpSocket),    │ total
-            │            proved: byte-stream and datagram semantics  │
-            ├───────────────────────────────────────────────────────┤
-            │ core/      sans-IO engine: Interface::poll(now, rx) →  │ total, no alloc
-            │            (tx batch, events); fixed pools; timers     │ on the hot path
-            │  ├ tcp/    state machine, reassembly, retransmit, RTO, │
-            │  │         congestion control (NewReno, then CUBIC)    │
-            │  ├ udp/ icmp/ arp/ ipv4/ icmpv6/ (NDP) ipv6/            │
-            │  └ wire/   zero-copy parse/emit views over &[u8]       │
-            ├───────────────────────────────────────────────────────┤
-            │ spec/      slow reference twins + AnTT specs from RFCs │ the source of truth
-            ├───────────────────────────────────────────────────────┤
-  Linux ◀── │ drivers/   tap, af_packet, (later) af_xdp; epoll loop  │ unconfined, thin
-            └───────────────────────────────────────────────────────┘
-            ffi/  C ABI exports (`proved = False`) so C and Rust can embed the stack
+  apps ───▶ api/      TCP and UDP sockets                                     total, proved
+            core/     Interface::poll(now, rx) → (tx batch, events); ARP,     total, proved,
+                      ICMP, neighbor discovery, UDP; fixed pools              no allocation
+            tcp/      sequence numbers, buffers, states, timers, congestion   total, proved
+            wire/     reading and writing headers in &[u8]                    total, proved
+  Linux ◀── drivers/  TAP, AF_PACKET, (later) AF_XDP; the epoll loop          unconfined, thin
+            ffi/      C ABI exports, so C and Rust can embed the stack        unproved
 ```
+
+`wire/` and `tcp/` exist. Each crate has its own `specs/` (what is claimed, from the RFCs: review these), `lemmas/`,
+`src/` and `proofs/`. `compare/` tests and times them against smoltcp, and is no part of the stack.
 
 Design rules:
 - **The core never calls the OS.** Time, randomness (ISNs, ephemeral ports) and frames are passed in.
@@ -58,10 +65,10 @@ Proofs only mean something if the spec is right, so specs stay small, follow the
 | # | Property | Where |
 |---|---|---|
 | P1 | Every parser is total and never panics, for every input. Every out-of-range access is ruled out. | `wire/` (mostly from borrow checking and bounds obligations) |
-| P2 | `parse(emit(h)) == h`, and `emit` produces canonical bytes. Parsing rejects exactly what the spec rejects. | `wire/` against `spec/wire` |
-| P3 | The fast checksum equals the RFC 1071 reference, including incremental update (RFC 1624). | `wire/checksum` |
+| P2 | `parse(emit(h)) == h`, and `emit` produces canonical bytes. Parsing rejects exactly what the spec rejects. | `wire/` against `wire/specs` |
+| P3 | The fast checksum equals the RFC 1071 reference. Incremental update (RFC 1624) is only needed for forwarding, and isn't planned yet. | `wire/checksum` |
 | P4 | Sequence-number arithmetic modulo 2³² is correct (RFC 9293 §3.4 comparisons). | `tcp/seq` |
-| P5 | The TCP engine **refines** the RFC 9293 event-processing spec: every transition the fast engine makes is one the spec allows. | `tcp/` against `spec/tcp` |
+| P5 | The TCP engine **refines** the RFC 9293 event-processing spec: every transition the fast engine makes is one the spec allows. | `tcp/` against `tcp/specs` |
 | P6 | **Stream safety:** bytes delivered to the application are exactly a prefix of the peer's in-order stream. No duplication, no reordering, no gaps. | `tcp/` and `api/` |
 | P7 | The receive window is never exceeded, and no buffer overflows or leaks a connection slot. | `tcp/`, `core/` |
 | P8 | UDP delivers a datagram whole or not at all, and only to the bound socket. | `udp/`, `api/` |
@@ -76,10 +83,10 @@ Each milestone ends with green proofs **and** green interop tests.
 | M | Deliverable | Done when |
 |---|---|---|
 | **M0** | Toolchain and repo: pinned Rattle, Bazel module, CI, a "hello" crate proved and run, a TAP test harness using Linux network namespaces | `bazel test //...` passes in CI |
-| **M1** | `spec/wire` plus `wire/`: Ethernet II, ARP, IPv4 (options parsed but not acted on), IPv6 (the fixed header; extension headers not walked), ICMP and ICMPv6 echo, neighbor discovery (RFC 4861), UDP, the TCP header and options (MSS, window scale, SACK-permitted, timestamps), checksum | P1–P3 proved. Round-trips over a pcap corpus pass. Fuzzed differentially against smoltcp's parsers. |
+| **M1** (part done, see Status) | `wire/`: Ethernet II, ARP, IPv4 (options parsed but not acted on), IPv6 (the fixed header; extension headers not walked), ICMP and ICMPv6 echo, neighbor discovery (RFC 4861), UDP, the TCP header and options (MSS, window scale, SACK-permitted, timestamps), checksum | P1–P3 proved. Round-trips over a pcap corpus pass. Fuzzed differentially against smoltcp's parsers. |
 | **M2** | `core/` with ARP and ICMP, neighbor discovery and ICMPv6, plus the TAP driver | `ping` from the Linux host to our stack succeeds over IPv4 and IPv6 |
 | **M3** | UDP and `api::UdpSocket` | A UDP echo server answers `nc -u`. P8 proved. |
-| **M4** | TCP part 1: `spec/tcp` (the RFC 9293 state machine), handshake, data transfer, FIN/RST, retransmission, RTO (RFC 6298) | `curl` gets a page from our HTTP demo. packetdrill basics pass. P4–P7 proved. |
+| **M4** (started, before M2 and M3) | TCP part 1: the RFC 9293 state machine, handshake, data transfer, FIN/RST, retransmission, RTO (RFC 6298) | `curl` gets a page from our HTTP demo. packetdrill basics pass. P4–P7 proved. |
 | **M5** | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
 | **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
@@ -90,15 +97,15 @@ Proofs cover the implementation against the spec. Tests cover the spec against r
 
 1. **Rattle `#[test]`s:** unit tests and RFC worked examples, such as the checksum examples in RFC 1071.
 2. **Spec conformance against real traffic:** replay pcap corpora (our own captures between
-   Linux hosts) through `spec/` and the fast path, and check both accept and decode identically.
+   Linux hosts) through the specs and the code, and check both accept and decode identically.
 3. **Interop in Linux network namespaces:** one namespace holds our stack on a TAP device, the other
    the real Linux stack. We run `ping`, `nc`, `curl`, `iperf3` and `wrk`, with `tc netem` for loss, reorder,
    duplication and delay.
 4. **packetdrill (GPL-2, run as an external tool only):** scripted TCP edge cases, using scripts we write ourselves.
 5. **Differential fuzzing against smoltcp (0BSD):** feed both the same frames and compare the parse results and responses.
-6. **Benchmarks:** `tools/compare.sh` times each layer against smoltcp now. Once there is TCP, port smoltcp's
-   `examples/loopback_benchmark.rs` (15 Gbit/s for smoltcp on the development container) and its throughput
-   example over TAP, then add packets per second, p50/p99 latency and CPU per packet, against Linux too.
+6. **Benchmarks:** `tools/compare.sh` times each layer against smoltcp, and `compare/stack` times smoltcp's whole
+   stack: two hosts joined in memory. Ours goes in there next to it. The same test varies up to 2x between runs on the
+   development machine, so both have to run in turn, in one program. Then TAP, against Linux too.
 7. **smoltcp's own tests:** its 697 tests call its Rust API, so they can't run on ours. Port the scenarios worth
    having, mainly the 204 in `socket/tcp.rs`, and `tests/netsim.rs` (loss and delay). Its fuzz corpus is in use.
 
@@ -106,7 +113,7 @@ Proofs cover the implementation against the spec. Tests cover the spec against r
 
 | Risk | Mitigation |
 |---|---|
-| Solved: bootstrapping the compiler | The fork's CI built it in 4 h, and its last two stages matched byte for byte. Rebuild only when we change the pinned commit. |
+| Solved: bootstrapping the compiler | The fork's CI built it in 4 h, and its last two stages matched byte for byte. A weekly job that follows upstream and rebuilds is written, and starts once `ci` is the fork's default branch. Rerun the proofs before moving to a new compiler. |
 | Rattle is unmaintained, with known holes in the front end and AnTT | Pin one commit and keep the stack's specs small and reviewable. Keep a "known Rattle issues" list. Interop tests guard against miscompilation. |
 | Proof effort for TCP is large | Prove P1–P4 first (cheap, high value). Develop TCP in the Rust dialect, which gets automatic safety proofs, and then tighten it to full contracts module by module. |
 | `mmap` is missing, which blocks AF_XDP | Phase 1 uses TAP and AF_PACKET. Phase 2 either adds `mmap` to Rattle's generated syscall wrappers in our pinned fork, or uses one documented foreign axiom. |
@@ -115,8 +122,8 @@ Proofs cover the implementation against the spec. Tests cover the spec against r
 
 ## 7. Design: the TCP state machine (M4)
 
-Its first module, `tcp/src/seq.rt`, is written and proved, and the rest is not started. The wire formats that it needs
-are done: the TCP header with its options, and the checksum over an IPv4 or IPv6 pseudo-header.
+`seq`, `ring`, `send` and `receive` are written and proved, `state` is in progress, and the rest is not started. The
+wire formats that it needs are done: the TCP header with its options, and the checksum over an IPv4 or IPv6 pseudo-header.
 
 **IP versions.** The state machine never looks at an address. It gets segments that `wire::tcp::parse` accepted, and
 connections are found by a key that holds `pseudo::Addresses` and the ports. IPv4 and IPv6 differ in that key, in the

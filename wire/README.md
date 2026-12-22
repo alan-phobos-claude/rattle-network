@@ -78,10 +78,10 @@ several runs on a shared 4-core cloud machine (`bazel run //compare/timing` and 
 
 | Bytes | 20 | 64 | 256 | 576 | 1460 | 9000 | 65535 |
 |---|---|---|---|---|---|---|---|
-| `-O3`, `sum` | 2.4 | 2.9 | 5.0 | 8.4 | 18.2 | 98.7 | 663 |
-| `-O3`, by hand | 2.9 | 2.7 | 4.5 | 7.6 | 19.8 | 99.7 | 671 |
-| Dev build, `sum` | 5.8 | 10.2 | 28.4 | 44.1 | 93.3 | 563 | 3599 |
-| Dev build, by hand | 4.1 | 4.9 | 11.1 | 21.4 | 51.1 | 287 | 1815 |
+| `-O3`, `sum` | 2.4 | 2.9 | 5.0 | 8.4 | 18.2 | 100.7 | 774 |
+| `-O3`, by hand | 2.9 | 2.7 | 4.5 | 7.6 | 19.8 | 101.7 | 783 |
+| Dev build, `sum` | 5.8 | 10.2 | 28.4 | 44.1 | 93.3 | 574 | 4199 |
+| Dev build, by hand | 4.1 | 4.9 | 11.1 | 21.4 | 51.1 | 293 | 2118 |
 
 So build with `o3 = True` and `whole_program = True`. A dev build doesn't vectorize the loop as well.
 

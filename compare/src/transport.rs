@@ -207,14 +207,15 @@ fn same_udp(ours: &Stack, is_v6: bool, pair: &Pair, datagram: &[u8], counts: &mu
 
 /// Changes some packets, and cuts some short or adds to them.
 pub fn mutate(random: &mut Random, round: usize, packet: &mut Vec<u8>) {
-    let at = random.below(packet.len());
-    if round % 2 == 0 {
-        packet[at] = random.next() as u8;
-    }
     match round % 7 {
-        0 => packet.truncate(at),
+        0 => packet.truncate(random.below(packet.len())),
         1 => packet.extend_from_slice(&[0xa5; 5]),
         _ => {}
+    }
+    // After the cut, which would otherwise take the changed byte with it.
+    if round % 2 == 0 && !packet.is_empty() {
+        let at = random.below(packet.len());
+        packet[at] ^= 1 + random.below(255) as u8;
     }
 }
 
