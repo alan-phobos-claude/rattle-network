@@ -7,16 +7,16 @@
 -- their positions. `Stores` and `Delivers` keep that, so what the application gets is a prefix of the stream if every
 -- segment carried the stream's bytes.
 --
--- The window ends at position `read` + the ring's size. That never moves back, since `read` only grows.
+-- `Stores` and `Delivers` also say that the window's end stays or moves on, never back.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.tcp.specs.Ring use byte
 pub from Rattle.tcp.specs.Ring use Reads
 from Rattle.tcp.specs.Seq use min
 from Rattle.tcp.types use receive-Receive as Receive, receive-Run as Run
-from native.List use drop, get_or, length
+from native.List use drop, get_or, length, take
 from std.Bool use Bool, false, true
-from std.List use List
+from std.List use List, [], ◌++◌
 from std.Path use ◌≡◌
 
 abbrev pub free : Run
@@ -91,10 +91,18 @@ Carries stream expected at seq text =
     × (expected ≤ at + 2147483648)
     × ((i : ℕ) → i < length text → get_or text i 0 ≡ stream (at + i))
 
+-- The end of the window, whose number is this modulo 2 ^ 32.
+abbrev pub window_end : (size : ℕ) → Receive → ℕ
+window_end size r = r.next + (size - r.len)
+
 pub record Stores (old new : Receive) (ring ring' : List ℕ) (seq : ℕ) (text : List ℕ) (more : ℕ) : Type 0 where
   pub size : length ring' ≡ length ring
   pub sound : Sound (length ring) new
   pub len : new.len ≡ old.len + more
+  pub start : new.start ≡ old.start
+  pub edge : window_end (length ring) new % 4294967296 ≡ window_end (length ring) old % 4294967296
+  -- Whatever the segment says, the bytes that the application can already read stay.
+  pub unread : (n : ℕ) → n < old.len → byte ring' (old.start + n) ≡ byte ring (old.start + n)
   pub holds : (stream : ℕ → ℕ) (read at : ℕ)
       → Holds stream read old ring
       → Carries stream (read + old.len) at seq text
@@ -106,11 +114,21 @@ pub record Stores (old new : Receive) (ring ring' : List ℕ) (seq : ℕ) (text 
       → at ≤ expected
       → expected ≤ at + 2147483648
       → min (length text - (expected - at)) (length ring - old.len) ≤ more
+  -- Text beyond a gap is noted as far as the window goes, unless every run is in use.
+  pub early : (expected at : ℕ)
+      → expected % 4294967296 ≡ old.next
+      → at % 4294967296 ≡ seq
+      → expected < at
+      → at < expected + 2147483648
+      → 0 < min (length text) (length ring - old.len - (at - expected))
+      → (is_noted : Bool)
+        × IsNoted new.runs (at - expected) (min (length text) (length ring - old.len - (at - expected))) is_noted
 
 pub record Consumes (size : ℕ) (old new : Receive) (count : ℕ) : Type 0 where
   pub sound : Sound size new
   pub len : new.len ≡ old.len - count
   pub next : new.next ≡ old.next
+  pub edge : window_end size new ≡ window_end size old + count
   pub holds : (stream : ℕ → ℕ) (read : ℕ) (ring : List ℕ) → length ring ≡ size
       → Holds stream read old ring → Holds stream (read + count) new ring
 
@@ -122,3 +140,21 @@ pub record Delivers (old new : Receive) (ring out out' : List ℕ) (count : ℕ)
   pub consumed : Consumes (length ring) old new count
   pub bytes : (stream : ℕ → ℕ) (read : ℕ) → Holds stream read old ring
       → (i : ℕ) → i < count → get_or out' i 0 ≡ stream (read + i)
+
+-- ---- All of a connection
+
+-- `got` is all that the application has read since the start, after any segments of the stream in any order.
+pub data History (stream : ℕ → ℕ) (first : ℕ) : (r : Receive) (ring got : List ℕ) → Type 0 where
+  begins : {r : Receive} {ring : List ℕ} → Starts first r → History stream first r ring []
+  stores : {r r' : Receive} {ring ring' got : List ℕ} {seq more : ℕ} (text : List ℕ) (at : ℕ)
+      → History stream first r ring got
+      → Carries stream (first + length got + r.len) at seq text
+      → Stores r r' ring ring' seq text more
+      → History stream first r' ring' got
+  reads : {r r' : Receive} {ring got out out' : List ℕ} (count : ℕ)
+      → History stream first r ring got
+      → Delivers r r' ring out out' count
+      → History stream first r' ring (got ++ take count out')
+
+abbrev pub IsPrefix : (stream : ℕ → ℕ) (first : ℕ) → List ℕ → Type 0
+IsPrefix stream first got = (i : ℕ) → i < length got → get_or got i 0 ≡ stream (first + i)

@@ -137,8 +137,9 @@ RCV.NXT, RCV.WND, IRS and what the options agreed on.
 |---|---|---|
 | `seq` (done) | `is_acceptable`, `part` (what a receiver takes of a segment's text) and `acked` (what an ACK newly covers) | P4: for positions in the unbounded stream that are at most 2^31 apart, and at most 2^32 in flight. `is_acceptable` is the table of 3.10.7.4 |
 | `state` | The step for segments: RST, SYN, ACK and FIN, with the challenge ACKs of RFC 5961 | P5: each step is one that the spec's relation allows. No state is left by an edge that 3.3.2 lacks, but for resets |
-| `send` | The send buffer, what to send next, and what an ACK frees, by `seq::acked` | SND.UNA ≤ SND.NXT, both inside the buffer. Every segment carries the application's bytes for its sequence numbers |
-| `receive` | The receive buffer and reassembly, with a fixed number of gaps. `seq::part` says what to copy and where | P6: what the application gets is a prefix of the peer's stream. P7: nothing is stored beyond the window |
+| `ring` (done) | Copies to and from the caller's ring of bytes, for `send` and `receive` | Each byte lands where a read finds it, and no other changes |
+| `send` (done) | The send buffer, and what an ACK frees, by `seq::acked`. The caller says how much to send next | SND.UNA ≤ SND.NXT, both inside the buffer. Every segment carries the application's bytes for its sequence numbers |
+| `receive` (done) | The receive buffer and reassembly, with a fixed number of gaps. `seq::part` says what to copy and where | P6: what the application gets is a prefix of the peer's stream (`gets-prefix`). P7: nothing is stored beyond the window, whose end never moves back |
 | `timer` | RTO (RFC 6298), zero-window probes, TIME-WAIT | P9: while data is unacknowledged a timer is set, and the RTO stays between its bounds |
 | `congestion` | NewReno (M5) | Only that it never widens what the peer's window allows |
 | `step` | The step itself, which calls the others | The invariant that joins them holds after every step |

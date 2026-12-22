@@ -95,6 +95,24 @@ frees size old count sound sent = record
     positive : 0 < size
     positive = omega sound.start
 
+-- Once nothing is left, the start may be anywhere.
+pub frees-all : (size : ℕ) (old : Send) (count : ℕ) → Sound size old → count ≤ old.sent → count ≡ old.len
+    → Frees size old (record
+        { unacked = (old.unacked + count) % 4294967296
+        ; start = 0
+        ; len = old.len - count
+        ; sent = old.sent - count
+        }) count
+frees-all size old count sound sent all = record
+  { sound = record { small = sound.small; start = omega sound.start; fits = omega sound.fits; sent = omega sound.sent }
+  ; len = refl
+  ; sent = refl
+  ; holds = λ stream una ring size-is holds. record
+      { unacked = omega holds.unacked
+      ; bytes = λ n lt. absurd (omega (lt, all))
+      }
+  }
+
 -- What is newly acknowledged was sent.
 pub acked-sent : (unacked sent ack count : ℕ) → unacked < 4294967296 → sent < 4294967296
     → Acks unacked ((unacked + sent) % 4294967296) ack (some count) → count ≤ sent

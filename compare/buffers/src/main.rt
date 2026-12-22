@@ -9,13 +9,20 @@ use std::time::Instant;
 use tcp::receive::Receive;
 use tcp::send::Send;
 
+ghost { use Rattle.tcp.specs.Receive as receive_spec };
+ghost { use Rattle.tcp.specs.Send as send_spec };
+
 const RING: usize = 65536;
 const CALLS: usize = 20000;
 
 /// One segment in order goes in, and then out to the application.
 #[unconfined]
-fn in_order(receive: &mut Receive, ring: &mut [u8], text: &[u8], out: &mut [u8]) {
-    for _ in 0..CALLS {
+fn in_order(receive: &mut Receive, ring: &mut [u8], text: &[u8], out: &mut [u8])
+    requires sound { receive_spec.Sound (length ring.old) receive.old }
+    requires short { length text.now ≤ 1448 }
+    ensures { (length ring.new ≡ length ring.old) × receive_spec.Sound (length ring.old) receive.new }
+{
+    'segments: for _ in 0..CALLS {
         let text: &[u8] = black_box(text);
         black_box(receive.store(ring, receive.next, text));
         black_box(receive.read(ring, out));
@@ -25,8 +32,12 @@ fn in_order(receive: &mut Receive, ring: &mut [u8], text: &[u8], out: &mut [u8])
 
 /// The same, without the copy to the application, which looks at the bytes where they are.
 #[unconfined]
-fn borrowed(receive: &mut Receive, ring: &mut [u8], text: &[u8]) {
-    for _ in 0..CALLS {
+fn borrowed(receive: &mut Receive, ring: &mut [u8], text: &[u8])
+    requires sound { receive_spec.Sound (length ring.old) receive.old }
+    requires short { length text.now ≤ 1448 }
+    ensures { (length ring.new ≡ length ring.old) × receive_spec.Sound (length ring.old) receive.new }
+{
+    'segments: for _ in 0..CALLS {
         let text: &[u8] = black_box(text);
         let more = receive.store(ring, receive.next, text);
         black_box(receive.readable(ring));
@@ -36,8 +47,12 @@ fn borrowed(receive: &mut Receive, ring: &mut [u8], text: &[u8]) {
 
 /// Two segments arrive the wrong way round.
 #[unconfined]
-fn swapped(receive: &mut Receive, ring: &mut [u8], text: &[u8], out: &mut [u8]) {
-    for _ in 0..CALLS / 2 {
+fn swapped(receive: &mut Receive, ring: &mut [u8], text: &[u8], out: &mut [u8])
+    requires sound { receive_spec.Sound (length ring.old) receive.old }
+    requires short { length text.now ≤ 1448 }
+    ensures { (length ring.new ≡ length ring.old) × receive_spec.Sound (length ring.old) receive.new }
+{
+    'segments: for _ in 0..CALLS / 2 {
         let text: &[u8] = black_box(text);
         let first = receive.next;
         black_box(receive.store(ring, first.wrapping_add(text.len() as u32), text));
@@ -51,10 +66,16 @@ fn swapped(receive: &mut Receive, ring: &mut [u8], text: &[u8], out: &mut [u8]) 
 
 /// The application writes a segment's text, it goes into a packet, and the peer acknowledges it.
 #[unconfined]
-fn sent(send: &mut Send, ring: &mut [u8], text: &[u8], packet: &mut [u8]) {
-    for _ in 0..CALLS {
+fn sent(send: &mut Send, ring: &mut [u8], text: &[u8], packet: &mut [u8])
+    requires sound { send_spec.Sound (length ring.old) send.old }
+{
+    'segments: for _ in 0..CALLS {
         let text: &[u8] = black_box(text);
         let count = send.write(ring, text) as u32;
+        // Neither happens, which `measure` checks, and so nothing has to prove it.
+        if packet.len() > send.len as usize || count > send.len - send.sent {
+            return;
+        }
         send.copy(ring, 0, packet);
         black_box(&mut *packet);
         send.advance(count);
@@ -68,37 +89,48 @@ fn report(name: &str, text: &[u8], best: u64) {
     println!("{} {} {}.{}", name, text.len(), tenths / 10, tenths % 10);
 }
 
+/// Times each step with segments of `len` bytes.
 #[unconfined]
-fn main() {
+fn measure(len: usize)
+    requires { len ≤ 1448 }
+{
     let bytes = [165u8; 1448];
     let mut ring = [0u8; RING];
     let mut out = [0u8; 1448];
-    for len in [64usize, 536, 1448] {
-        let text = bytes.split_at(len).0;
-        let mut best = [1u64 << 60; 4];
-        for _ in 0..200 {
-            let mut receive = Receive::new(1000);
-            let start = Instant::now();
-            in_order(&mut receive, &mut ring, text, out.split_at_mut(len).0);
-            let one = start.elapsed();
-            let start = Instant::now();
-            borrowed(&mut receive, &mut ring, text);
-            let two = start.elapsed();
-            let start = Instant::now();
-            swapped(&mut receive, &mut ring, text, out.split_at_mut(len).0);
-            let three = start.elapsed();
-            let mut send = Send::new(1000);
-            let start = Instant::now();
-            sent(&mut send, &mut ring, text, out.split_at_mut(len).0);
-            let four = start.elapsed();
-            best[0] = best[0].min((one.as_nanos() % (1 << 62)) as u64);
-            best[1] = best[1].min((two.as_nanos() % (1 << 62)) as u64);
-            best[2] = best[2].min((three.as_nanos() % (1 << 62)) as u64);
-            best[3] = best[3].min((four.as_nanos() % (1 << 62)) as u64);
+    let text = bytes.split_at(len).0;
+    let mut best = [1u64 << 60; 4];
+    for _ in 0..200 {
+        let mut receive = Receive::new(1000);
+        let start = Instant::now();
+        in_order(&mut receive, &mut ring, text, out.split_at_mut(len).0);
+        let one = start.elapsed();
+        let start = Instant::now();
+        borrowed(&mut receive, &mut ring, text);
+        let two = start.elapsed();
+        let start = Instant::now();
+        swapped(&mut receive, &mut ring, text, out.split_at_mut(len).0);
+        let three = start.elapsed();
+        let mut send = Send::new(1000);
+        let start = Instant::now();
+        sent(&mut send, &mut ring, text, out.split_at_mut(len).0);
+        let four = start.elapsed();
+        if send.unacked != 1000u32.wrapping_add((CALLS as u32).wrapping_mul(len as u32)) {
+            println!("a segment wasn't sent whole");
         }
-        report("in-order", text, best[0]);
-        report("borrowed", text, best[1]);
-        report("swapped", text, best[2]);
-        report("send", text, best[3]);
+        best[0] = best[0].min((one.as_nanos() % (1 << 62)) as u64);
+        best[1] = best[1].min((two.as_nanos() % (1 << 62)) as u64);
+        best[2] = best[2].min((three.as_nanos() % (1 << 62)) as u64);
+        best[3] = best[3].min((four.as_nanos() % (1 << 62)) as u64);
     }
+    report("in-order", text, best[0]);
+    report("borrowed", text, best[1]);
+    report("swapped", text, best[2]);
+    report("send", text, best[3]);
+}
+
+#[unconfined]
+fn main() {
+    measure(64);
+    measure(536);
+    measure(1448);
 }

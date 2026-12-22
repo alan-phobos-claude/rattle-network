@@ -1,0 +1,21 @@
+-- SPDX-License-Identifier: MIT
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.buffers.crate.given use borrowed-given, in_order-given, sent-given, swapped-given
+from Rattle.tcp.specs.Receive use Sound
+use Rattle.tcp.specs.Send as send
+from native.List use length
+
+abbrev pub in_order {𝓁} : in_order-given {𝓁, _}
+in_order = record { segments = λ now. Sound (length now.ring.old) now.receive.old }
+
+abbrev pub borrowed {𝓁} : borrowed-given {𝓁, _}
+borrowed = record { segments = λ now. Sound (length now.ring.old) now.receive.old }
+
+abbrev pub swapped {𝓁} : swapped-given {𝓁, _}
+swapped = record { segments = λ now. Sound (length now.ring.old) now.receive.old }
+
+abbrev pub sent {𝓁} : sent-given {𝓁, _}
+sent = record { segments = λ now. send.Sound (length now.ring.old) now.send.old }

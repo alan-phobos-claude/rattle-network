@@ -5,7 +5,6 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 rattle_binary(
     name = "buffers",
     fallback = False,
-    proved = False,
     o3 = True,
     root = "src/main.rt",
     whole_program = True,

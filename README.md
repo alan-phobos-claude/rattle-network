@@ -20,6 +20,8 @@ bazel build //wire                        # prove; the first run also checks Rat
 tools/check-specs.sh                      # only the specs and lemmas, with AnTT (`cargo build` in ../rattle/antt)
 tools/compare.sh                          # test and time against smoltcp
 bazel run //compare/timing                # time the checksum in a proved program
+bazel run //compare/buffers               # time TCP's buffers in a proved program
+(cd compare && cargo run --release --bin buffers)   # the same with smoltcp's
 ```
 
 License: MIT.

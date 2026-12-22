@@ -7,7 +7,7 @@ from Prim.Native.Nat use ◌+◌, ◌-◌, ◌%◌, ◌≤◌
 from Rattle.tcp.crate.needs use
     send-impl-Send-acknowledge-free-requires-clause-sent-goal, send-impl-Send-copy-returns-goal,
     send-impl-Send-free-returns-goal, send-impl-Send-segment-returns-goal, send-impl-Send-write-returns-goal
-from Rattle.tcp.specs.Lemmas.Send use acked-sent, accepts, carries, frees
+from Rattle.tcp.specs.Lemmas.Send use acked-sent, accepts, carries, frees, frees-all
 from Rattle.tcp.specs.Ring use wrap
 from Rattle.tcp.specs.Seq use min
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
@@ -46,8 +46,15 @@ pub send-impl-Send-free-returns {𝓁} : send-impl-Send-free-returns-goal {𝓁}
 send-impl-Send-free-returns known =
   let next : known.wrapping_add-unacked.result ≡ (known.args.self.old.unacked + known.args.count) % 4294967296 =
     grind_qf in
-  rw (known.end-self, next, known.wrap.ensures.value)
-    (frees known.args.size known.args.self.old known.args.count known.requires.sound known.requires.sent)
+  elim known.if-count-len.branch [
+    | inl way ↦
+        rw (known.end-self, next, way.self-start-is)
+          (frees-all known.args.size known.args.self.old known.args.count known.requires.sound known.requires.sent
+            way.if-count-len.is)
+    | inr way ↦
+        rw (known.end-self, next, way.self-start-is, way.wrap.ensures.value)
+          (frees known.args.size known.args.self.old known.args.count known.requires.sound known.requires.sent)
+  ]
 
 pub send-impl-Send-acknowledge-free-requires-clause-sent {𝓁} : send-impl-Send-acknowledge-free-requires-clause-sent-goal {𝓁}
 send-impl-Send-acknowledge-free-requires-clause-sent known =

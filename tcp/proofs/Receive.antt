@@ -10,7 +10,8 @@ from Rattle.tcp.crate.needs use
     receive-impl-Receive-store-returns-goal, receive-impl-Receive-store-returns-then-at-ne0-goal,
     receive-join-reach-preserved-goal, receive-note-returns-goal, receive-note-runs-init-goal,
     receive-note-runs-preserved-goal
-from Rattle.tcp.specs.Lemmas.Receive use consumes, delivers, kept, part-fits, starts, stores-early, stores-next
+from Rattle.tcp.specs.Lemmas.Receive use
+    consumes, consumes-all, delivers, kept, part-fits, starts, stores-early, stores-next
 from Rattle.tcp.specs.Lemmas.Runs use
     joins-none, noted, noting-apart, noting-free, noting-joined, noting-starts, reaching-joined, reaching-next, run-is
 from Rattle.tcp.specs.Receive use Joins, run
@@ -75,8 +76,16 @@ receive-impl-Receive-store-returns known =
 
 pub receive-impl-Receive-consume-returns {𝓁} : receive-impl-Receive-consume-returns-goal {𝓁}
 receive-impl-Receive-consume-returns known =
-  rw (known.end-self, known.wrap.ensures.value)
-    (consumes known.args.size known.args.self.old known.args.count known.requires.sound known.requires.some)
+  let sound = known.requires.sound in
+  elim known.after-if-count-len.branch [
+    | inl way ↦
+        rw (known.end-self, way.self-start-is)
+          (consumes-all known.args.size known.args.self.old known.args.count sound way.if-count-len.is
+            way.if-not-has_runs.is)
+    | inr way ↦
+        rw (known.end-self, way.self-start-is, way.wrap.ensures.value)
+          (consumes known.args.size known.args.self.old known.args.count sound known.requires.some)
+  ]
 
 pub receive-impl-Receive-read-returns {𝓁} : receive-impl-Receive-read-returns-goal {𝓁}
 receive-impl-Receive-read-returns known =

@@ -97,7 +97,12 @@ impl Receive {
         requires some { count ≤ self.old.len }
         ensures { spec.Consumes size self.old self.new count }
     {
-        self.start = ring::wrap(size, (self.start + count) as usize) as u32;
+        if count == self.len && !self.has_runs {
+            // Nothing is left, so the next bytes can go where the cache has the ring already.
+            self.start = 0;
+        } else {
+            self.start = ring::wrap(size, (self.start + count) as usize) as u32;
+        }
         self.len -= count;
     }
 

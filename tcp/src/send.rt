@@ -94,7 +94,12 @@ impl Send {
         ensures { spec.Frees size self.old self.new count }
     {
         self.unacked = self.unacked.wrapping_add(count);
-        self.start = ring::wrap(size, (self.start + count) as usize) as u32;
+        if count == self.len {
+            // Nothing is left, so the next bytes can go where the cache has the ring already.
+            self.start = 0;
+        } else {
+            self.start = ring::wrap(size, (self.start + count) as usize) as u32;
+        }
         self.len -= count;
         self.sent -= count;
     }

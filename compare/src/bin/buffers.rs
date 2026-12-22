@@ -20,7 +20,7 @@ impl Receive {
     #[inline(always)]
     fn store(&mut self, offset: usize, text: &[u8]) -> usize {
         let Ok(contiguous) = self.assembler.add_then_remove_front(offset, text.len()) else { return 0 };
-        self.ring.write_unallocated(offset, text);
+        black_box(self.ring.write_unallocated(offset, text));
         if contiguous != 0 {
             self.ring.enqueue_unallocated(contiguous);
         }
@@ -63,7 +63,7 @@ fn sent(ring: &mut RingBuffer<'static, u8>, text: &[u8], packet: &mut [u8]) {
     for _ in 0..CALLS {
         let text = black_box(text);
         let count = ring.enqueue_slice(text);
-        ring.read_allocated(0, packet);
+        black_box(ring.read_allocated(0, packet));
         black_box(&mut *packet);
         ring.dequeue_allocated(black_box(count));
     }

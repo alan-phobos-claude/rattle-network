@@ -5,12 +5,13 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.tcp.specs.Lemmas.Ring use byte-moved, inside-at, outside-at, wrapped
 from Rattle.tcp.specs.Receive use
-    Agree, AreUnused, Carries, Consumes, Delivers, Holds, Joins, Notes, Sound, Starts, Stores, Within, free, run
+    Agree, AreUnused, Carries, Consumes, Delivers, History, Holds, IsPrefix, Joins, Notes, Sound, Starts, Stores, Within, begins, free, reads, run,
+    stores
 from Rattle.tcp.specs.Ring use Reads, Written, byte, wrap
 from Rattle.tcp.specs.Seq use Takes, min
 from Rattle.tcp.types use receive-Receive as Receive, receive-Run as Run, seq-Part as Part
 from native.List use
-    drop, drop_left, get_or, get_or-append, get_or-drop, get_or-take, length, length-append, length-drop, length-take_of_le, replicate, take
+    drop, drop_left, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length, length-append, length-drop, length-take_of_le, replicate, take
 from std.Bool use Bool, false, true
 from std.List use List, ◌++◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -106,6 +107,15 @@ takes-all next window seq len part takes more enough expected at one other befor
       is.2 ∙ ap (λ n. min (len - (expected - at)) n) (omega none) in
     omega (sym keep, enough (is.1 ∙ none))
 
+takes-early : (next window seq len : ℕ) (part : Part) → Takes next window seq len part
+    → (expected at : ℕ) → expected % 4294967296 ≡ next → at % 4294967296 ≡ seq
+    → expected < at → at < expected + 2147483648
+    → (part.at ≡ at - expected) × (part.keep ≡ min len (window - (at - expected)))
+takes-early next window seq len part takes expected at one other after close =
+    let is = takes expected at one other close (omega after) in
+    let none : len - (expected - at) ≡ len = omega after in
+    (is.1, is.2 ∙ ap (λ n. min n (window - (at - expected))) none)
+
 pub stores-nothing : (r : Receive) (ring text : List ℕ) (seq : ℕ) (part : Part)
     → Sound (length ring) r → Takes r.next (length ring - r.len) seq (length text) part → part.keep ≡ 0
     → Stores r r ring ring seq text 0
@@ -113,8 +123,14 @@ stores-nothing r ring text seq part sound takes nothing = record
   { size = refl
   ; sound = sound
   ; len = omega
+  ; start = refl
+  ; edge = refl
+  ; unread = λ n lt. refl
   ; holds = λ stream read at holds carries. holds
   ; progress = takes-all r.next (length ring - r.len) seq (length text) part takes 0 (λ _. omega nothing)
+  ; early = λ expected at one other after close busy.
+      let is = takes-early r.next (length ring - r.len) seq (length text) part takes expected at one other after close in
+      absurd (omega (nothing, is.1, busy))
   }
 
 -- After the write, everything that was here still is.
@@ -137,11 +153,13 @@ mod _ (r : Receive) (ring ring' text : List ℕ) (seq : ℕ) (part : Part) (soun
   place : r.len + part.at < length ring
   place = omega (busy, fits.1, sound.fits)
 
+  unread : (n : ℕ) → n < r.len → byte ring' (r.start + n) ≡ byte ring (r.start + n)
+  unread n lt =
+      outside-at r.start (r.len + part.at) n written sound.start room place (omega (lt, sound.fits)) (inl (omega lt))
+
   ready-kept : (stream : ℕ → ℕ) (read : ℕ) → Holds stream read r ring
       → (n : ℕ) → n < r.len → byte ring' (r.start + n) ≡ stream (read + n)
-  ready-kept stream read holds n lt =
-      outside-at r.start (r.len + part.at) n written sound.start room place (omega (lt, sound.fits)) (inl (omega lt))
-      ∙ holds.ready n lt
+  ready-kept stream read holds n lt = unread n lt ∙ holds.ready n lt
 
   arrived : (stream : ℕ → ℕ) (read at : ℕ) → Holds stream read r ring → Carries stream (read + r.len) at seq text
       → (i : ℕ) → i < part.keep
@@ -189,6 +207,9 @@ mod _ (r : Receive) (ring ring' text : List ℕ) (seq : ℕ) (part : Part) (soun
         ; unused = λ e. absurd (grind_qf only (e))
         }
     ; len = omega
+    ; start = refl
+    ; edge = refl
+    ; unread = unread
     ; holds = λ stream read at holds carries. record
         { next = holds.next
         ; ready = ready-kept stream read holds
@@ -196,6 +217,9 @@ mod _ (r : Receive) (ring ring' text : List ℕ) (seq : ℕ) (part : Part) (soun
             (early-kept stream read at holds carries) (arrived stream read at holds carries)
         }
     ; progress = takes-all r.next (length ring - r.len) seq (length text) part takes 0 (λ e. absurd (omega (e, gap)))
+    ; early = λ expected at one other after close busy.
+        let is = takes-early r.next (length ring - r.len) seq (length text) part takes expected at one other after close in
+        (result, rw (sym is.1, sym is.0) notes.noted)
     }
 
   -- Bytes in order, and the runs that they reach.
@@ -220,6 +244,9 @@ mod _ (r : Receive) (ring ring' text : List ℕ) (seq : ℕ) (part : Part) (soun
         ; unused = joins.unused
         }
     ; len = refl
+    ; start = refl
+    ; edge = omega (within.0, sound.fits)
+    ; unread = unread
     ; holds = λ stream read at holds carries.
         let f : ℕ → ℕ = λ n. byte ring' (r.start + r.len + n) in
         let g : ℕ → ℕ = λ n. stream (read + r.len + n) in
@@ -245,6 +272,9 @@ mod _ (r : Receive) (ring ring' text : List ℕ) (seq : ℕ) (part : Part) (soun
               ∙ ap stream (let e : read + r.len + (more + m) ≡ read + (r.len + more) + m = omega in e)
           }
     ; progress = takes-all r.next (length ring - r.len) seq (length text) part takes more (λ _. joins.grows)
+    ; early = λ expected at one other after close busy.
+        let is = takes-early r.next (length ring - r.len) seq (length text) part takes expected at one other after close in
+        absurd (omega (none, is.0, after))
     }
     where
       within : (more ≤ length ring - r.len) × Within (length ring - r.len - more) runs
@@ -272,6 +302,7 @@ consumes size r count sound some = record
       }
   ; len = refl
   ; next = refl
+  ; edge = omega (sound.fits, some)
   ; holds = λ stream read ring size-is holds.
       let moved : (n : ℕ) → count + n < size → byte ring (wrap size (r.start + count) + n) ≡ byte ring (r.start + count + n) =
         λ n lt.
@@ -300,22 +331,84 @@ consumes size r count sound some = record
     busy-size : 0 < size
     busy-size = omega sound.start
 
+-- Once nothing is left, the start may be anywhere.
+pub consumes-all : (size : ℕ) (r : Receive) (count : ℕ) → Sound size r → count ≡ r.len → r.has_runs ≡ false
+    → Consumes size r (record
+        { next = r.next
+        ; start = 0
+        ; len = r.len - count
+        ; has_runs = r.has_runs
+        ; runs = r.runs
+        }) count
+consumes-all size r count sound all no-runs = record
+  { sound = record
+      { small = sound.small
+      ; start = omega sound.start
+      ; fits = omega sound.fits
+      ; within = λ k lt busy. absurd (omega (busy, sound.unused no-runs k lt))
+      ; unused = sound.unused
+      }
+  ; len = refl
+  ; next = refl
+  ; edge = omega (sound.fits, all)
+  ; holds = λ stream read ring size-is holds. record
+      { next = holds.next ∙ ap (λ n. n % 4294967296) (let e : read + r.len ≡ read + count + (r.len - count) = omega all in e)
+      ; ready = λ n lt. absurd (omega (lt, all))
+      ; early = λ k i lt below. absurd (omega (below, sound.unused no-runs k lt))
+      }
+  }
+
 pub delivers : (old new : Receive) (ring out bytes out' : List ℕ) (count : ℕ)
     → Sound (length ring) old → count ≡ min (length out) old.len
     → Reads ring old.start count bytes → out' ≡ bytes ++ drop count out
     → Consumes (length ring) old new count
     → Delivers old new ring out out' count
-delivers old new ring out bytes out' count sound all reads is consumed = record
+delivers old new ring out bytes out' count sound all whole is consumed = record
   { all = all
-  ; size = ap length is ∙ length-append bytes (drop count out) ∙ omega (reads.size, length-drop count out, bounds.0)
-  ; rest = ap (drop count) is ∙ ap (λ n. drop n (bytes ++ drop count out)) (sym reads.size) ∙ drop_left bytes (drop count out)
+  ; size = ap length is ∙ length-append bytes (drop count out) ∙ omega (whole.size, length-drop count out, bounds.0)
+  ; rest = ap (drop count) is ∙ ap (λ n. drop n (bytes ++ drop count out)) (sym whole.size) ∙ drop_left bytes (drop count out)
   ; consumed = consumed
   ; bytes = λ stream read holds i lt.
       ap (λ l. get_or l i 0) is
-      ∙ get_or-append bytes (drop count out) 0 i (omega (reads.size, lt))
-      ∙ reads.same i lt
+      ∙ get_or-append bytes (drop count out) 0 i (omega (whole.size, lt))
+      ∙ whole.same i lt
       ∙ holds.ready i (omega (lt, bounds.1))
   }
   where
     bounds : (count ≤ length out) × (count ≤ old.len)
     bounds = grind only (all)
+
+-- ---- All of a connection
+
+history : (stream : ℕ → ℕ) (first : ℕ) → first < 4294967296 → {r : Receive} {ring got : List ℕ}
+    → History stream first r ring got → Holds stream (first + length got) r ring × IsPrefix stream first got
+history stream first small (begins {r} {ring} starts) =
+    ( subst (λ n. Holds stream n r ring) (let e : first ≡ first + 0 = omega in e) (starts.holds stream ring small)
+    , λ i lt. absurd (omega lt) )
+history stream first small (stores {got = got} text at before carries step) =
+    let known = history stream first small before in
+    (step.holds stream (first + length got) at known.0 carries, known.1)
+history stream first small (reads {r} {r'} {ring} {got} {out} {out'} count before step) =
+    let known = history stream first small before in
+    let some : count ≤ length out' = grind only (step.all, step.size) in
+    let size : length (take count out') ≡ count = length-take_of_le count out' some in
+    let whole : length (got ++ take count out') ≡ length got + count =
+      length-append got (take count out') ∙ ap (λ n. length got + n) size in
+    ( subst (λ n. Holds stream n r' ring)
+        (let e : first + length got + count ≡ first + length (got ++ take count out') = omega whole in e)
+        (step.consumed.holds stream (first + length got) ring refl known.0)
+    , λ i lt.
+        let cases : (i < length got) ⊎ ((length got ≤ i) × (i - length got < count)) = omega (whole, lt) in
+        elim cases [
+          | inl old ↦ get_or-append got (take count out') 0 i old ∙ known.1 i old
+          | inr new ↦
+              get_or-append_right got (take count out') 0 i new.0
+              ∙ get_or-take count out' (i - length got) 0 new.1
+              ∙ step.bytes stream (first + length got) known.0 (i - length got) new.1
+              ∙ ap stream (let e : first + length got + (i - length got) ≡ first + i = omega new.0 in e)
+        ] )
+
+-- What the application gets is a prefix of the peer's stream.
+pub gets-prefix : (stream : ℕ → ℕ) (first : ℕ) → first < 4294967296 → {r : Receive} {ring got : List ℕ}
+    → History stream first r ring got → IsPrefix stream first got
+gets-prefix stream first small steps = (history stream first small steps).1
