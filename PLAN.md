@@ -115,7 +115,7 @@ Proofs cover the implementation against the spec. Tests cover the spec against r
 
 ## 7. Design: the TCP state machine (M4)
 
-Its first module, `tcp/src/seq.rt`, is written and proved, and the rest is not started. The wire formats that it needs
+Its modules `tcp/src/seq.rt` and `tcp/src/state.rt` are written and proved, and the rest is not finished. The wire formats that it needs
 are done: the TCP header with its options, and the checksum over an IPv4 or IPv6 pseudo-header.
 
 **IP versions.** The state machine never looks at an address. It gets segments that `wire::tcp::parse` accepted, and
@@ -128,15 +128,15 @@ send, bytes to deliver, and timers to set. It does no IO, and gets the time and 
 
 **States.** The eleven of RFC 9293, 3.3.2: LISTEN, SYN-SENT, SYN-RECEIVED, ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2,
 CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT, and CLOSED, which is the free slot. LISTEN is a type of its own, since it
-has no peer and no sequence numbers. The others share one record: SND.UNA, SND.NXT, SND.WND, SND.WL1, SND.WL2, ISS,
-RCV.NXT, RCV.WND, IRS and what the options agreed on.
+has no peer and no sequence numbers. The others share one record: SND.UNA, SND.NXT, SND.WND, SND.WL1, RCV.NXT, RCV.WND
+and what the options agreed on. SND.WL2, ISS and IRS are only in the spec, since they never make a difference.
 
 **Modules**, all in the crate `tcp/`, with one spec file each.
 
 | Module | What it has | What gets proved |
 |---|---|---|
 | `seq` (done) | `is_acceptable`, `part` (what a receiver takes of a segment's text) and `acked` (what an ACK newly covers) | P4: for positions in the unbounded stream that are at most 2^31 apart, and at most 2^32 in flight. `is_acceptable` is the table of 3.10.7.4 |
-| `state` | The step for segments: RST, SYN, ACK and FIN, with the challenge ACKs of RFC 5961 | P5: each step is one that the spec's relation allows. No state is left by an edge that 3.3.2 lacks, but for resets |
+| `state` (done) | The step for segments: RST, SYN, ACK and FIN, with the challenge ACKs of RFC 5961, and the user's open, close and abort | P5: each step is one that the spec's relation allows. No state is left by an edge that 3.3.2 lacks, but for resets |
 | `send` | The send buffer, what to send next, and what an ACK frees, by `seq::acked` | SND.UNA ≤ SND.NXT, both inside the buffer. Every segment carries the application's bytes for its sequence numbers |
 | `receive` | The receive buffer and reassembly, with a fixed number of gaps. `seq::part` says what to copy and where | P6: what the application gets is a prefix of the peer's stream. P7: nothing is stored beyond the window |
 | `timer` | RTO (RFC 6298), zero-window probes, TIME-WAIT | P9: while data is unacknowledged a timer is set, and the RTO stays between its bounds |
@@ -162,6 +162,14 @@ the connection (MUST-7). It ignores MSS, window scale and SACK-permitted without
 
 **Also decided.** We send no data on a SYN, and neither keep nor acknowledge what a peer sends on one, so it sends
 that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary data, and the urgent pointer is ignored.
+
+**Where `state` had to choose.** `tcp/specs/State.antt` has a rule for each case, and these are not the RFC's only way:
+- Malformed options reset a connection only at exactly RCV.NXT, like a RST. Elsewhere in the window they get a challenge ACK.
+- A SYN in SYN-RECEIVED gets a challenge ACK, and never sends a passive connection back to LISTEN.
+- A FIN outside of the window waits, by the table of 3.10.7.4. smoltcp and Linux take one at a full window.
+- An ACK older than SND.UNA changes no window but moves SND.WL1, which could otherwise fall 2^31 behind.
+- A FIN behind a gap isn't remembered, so the peer sends it again. smoltcp does the same.
+- Timestamps are agreed on, and PAWS (RFC 7323, 5) is still missing.
 
 **The goal** is smoltcp's bandwidth, round-trip time and packet rate in `compare/stack`, or better. So the data path
 copies a byte at most twice from application to application on each side, and allocates nothing.

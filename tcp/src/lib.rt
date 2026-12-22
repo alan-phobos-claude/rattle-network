@@ -5,3 +5,4 @@
 #![total]
 
 pub mod seq;
+pub mod state;
