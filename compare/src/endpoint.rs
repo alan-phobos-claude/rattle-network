@@ -969,12 +969,15 @@ impl Peer {
     ///
     /// Its fast retransmit takes a whole segment from its buffer, also if that is more than the peer's window or was
     /// never sent, and puts the FIN behind it. If the peer then acknowledges what was in its window, smoltcp has no
-    /// timer for the rest.
+    /// timer for the rest. In CLOSING only the FIN may be left, which doesn't count towards send_queue().
     fn is_stalled(&mut self, now: u64) -> bool {
         self.deadline(now) == NEVER
             && match self {
                 Peer::Ours(_) => false,
-                Peer::Smoltcp { sockets, handle, .. } => sockets.get_mut::<tcp::Socket>(*handle).send_queue() != 0,
+                Peer::Smoltcp { sockets, handle, .. } => {
+                    let socket = sockets.get_mut::<tcp::Socket>(*handle);
+                    socket.send_queue() != 0 || socket.state() == tcp::State::Closing
+                }
             }
     }
     /// Whether this is ours, with a window for the peer and nothing in flight.
