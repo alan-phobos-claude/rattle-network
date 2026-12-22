@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: MIT
+
+//! The timers of a connection: retransmission (RFC 6298), zero-window probes, delayed ACKs, TIME-WAIT, keep-alive and
+//! the user timeout.
+//!
+//! All times are microseconds on one clock of the caller's, below 2^63. Milliseconds would make every round trip in
+//! a data center 0. The caller asks `due` for what to do, does it, and says so. Until then it stays due, so nothing is
+//! lost if a packet can't be sent.
+
+ghost { use Rattle.tcp.specs.Timer as spec };
+
+/// The deadline of a timer that isn't running.
+pub const NEVER: u64 = 18446744073709551615;
+/// RFC 6298, 2.5: "a maximum value MAY be placed on RTO provided it is at least 60 seconds".
+const MAX_TIMEOUT: u32 = 60_000_000;
+
+/// The same for all connections, or for each its own. All are in microseconds.
+#[derive(Clone, Copy)]
+pub struct Settings {
+    /// The least RTO, up to 60 s. RFC 6298, 2.4, says that it SHOULD be 1 s.
+    pub min_timeout: u32,
+    /// How long an ACK may wait, under 500 ms.
+    pub ack_delay: u32,
+    /// Two maximum segment lifetimes.
+    pub time_wait: u32,
+    /// Give up if the peer makes no progress for this long.
+    pub user_timeout: Option<u64>,
+    /// Ask a silent peer whether it is there after this long.
+    pub keep_alive: Option<u64>,
+}
+
+/// What we wait for from the peer.
+#[derive(Clone, Copy)]
+pub enum Wait {
+    Idle,
+    /// An ACK of what is in flight.
+    Flight,
+    /// A window, for text or a FIN that waits.
+    Shut,
+    /// The end of TIME-WAIT.
+    Linger,
+}
+
+/// What to do now.
+#[derive(Clone, Copy)]
+pub enum Due {
+    NotYet,
+    /// Close the connection, as the user timeout is over.
+    GiveUp,
+    /// Send the first segment that isn't acknowledged again, and say `resent`.
+    Resend,
+    /// Send a zero-window probe, and say `probed`.
+    Probe,
+    /// Send a keep-alive segment, and say `kept_alive`.
+    KeepAlive,
+    /// TIME-WAIT is over.
+    Close,
+    /// Send an ACK, and say `ack_sent`.
+    SendAck,
+}
+
+/// The estimator of RFC 6298, 2.
+#[derive(Clone, Copy)]
+pub struct Estimate {
+    /// 8 * SRTT
+    pub smoothed: u32,
+    /// 4 * RTTVAR
+    pub variation: u32,
+    pub is_measured: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Timer {
+    pub wait: Wait,
+    /// What `wait` waits for has to come before this.
+    pub at: u64,
+    pub give_up_at: u64,
+    pub ack_at: u64,
+    /// How much text came since our last ACK.
+    pub unanswered: u32,
+    /// RTO, backed off.
+    pub timeout: u32,
+    /// The time from the last probe to the next one.
+    pub probe_delay: u32,
+    /// Whether the time of a segment is being taken.
+    pub is_timing: bool,
+    /// The number behind that segment.
+    pub timed_end: u32,
+    pub timed_at: u64,
+    /// When something new was last sent.
+    pub sent_at: u64,
+    /// When we may challenge the peer again.
+    pub challenge_at: u64,
+    pub syn_resent: bool,
+    pub estimate: Estimate,
+}
+
+#[inline(always)]
+fn min(a: u32, b: u32) -> u32
+    ensures { result ≡ spec.min a b }
+{
+    if a < b { a } else { b }
+}
+
+#[inline(always)]
+fn max(a: u32, b: u32) -> u32
+    ensures { result ≡ spec.max a b }
+{
+    if a < b { b } else { a }
+}
+
+#[inline(always)]
+fn earlier(a: u64, b: u64) -> u64
+    ensures { result ≡ spec.min a b }
+{
+    if a < b { a } else { b }
+}
+
+#[inline(always)]
+fn after(now: u64, delay: Option<u64>) -> u64
+    requires { (now < spec.latest) × (spec.IsShort delay) }
+    ensures { result ≡ spec.after now delay }
+{
+    match delay {
+        None => NEVER,
+        Some(delay) => now + delay,
+    }
+}
+
+/// What a connection has to wait for. `is_lingering` is whether it is in TIME-WAIT, `is_waiting` whether there is text or
+/// a FIN to send, and `is_shut` whether the peer's window is 0 after the handshake.
+#[inline(always)]
+pub fn needed(is_lingering: bool, is_in_flight: bool, is_waiting: bool, is_shut: bool) -> Wait
+    ensures { spec.Needs is_lingering is_in_flight is_waiting is_shut result }
+{
+    if is_lingering {
+        Wait::Linger
+    } else if is_shut && (is_in_flight || is_waiting) {
+        Wait::Shut
+    } else if is_in_flight {
+        Wait::Flight
+    } else {
+        Wait::Idle
+    }
+}
+
+impl Settings {
+    /// smoltcp's, but for a TIME-WAIT of a minute as on Linux. The user timeout and keep-alive are off.
+    pub fn usual() -> Settings
+        ensures { spec.IsAllowed result }
+    {
+        Settings { min_timeout: 1_000_000, ack_delay: 10_000, time_wait: 60_000_000, user_timeout: None, keep_alive: None }
+    }
+}
+
+impl Estimate {
+    /// 2.2 and 2.3: the round trip took `took`.
+    #[inline(always)]
+    fn measure(&mut self, took: u32)
+        requires sound { spec.IsBounded self.old }
+        requires short { took ≤ spec.max_timeout }
+        ensures { spec.Measures self.old took self.new }
+    {
+        if self.is_measured {
+            let before = self.smoothed / 8;
+            let off = if before < took { took - before } else { before - took };
+            self.variation = self.variation - self.variation / 4 + off;
+            self.smoothed = self.smoothed - before + took;
+        } else {
+            self.variation = 2 * took;
+            self.smoothed = 8 * took;
+            self.is_measured = true;
+        }
+    }
+
+    /// RTO, from 2.2 to 2.5.
+    #[inline(always)]
+    fn timeout(&self, least: u32) -> u32
+        requires { spec.IsBounded self.now }
+        ensures { result ≡ spec.timeout_of self.now least }
+    {
+        max(least, min(self.smoothed / 8 + max(self.variation, 1), MAX_TIMEOUT))
+    }
+}
+
+impl Timer {
+    pub fn new(settings: &Settings) -> Timer
+        requires { spec.IsAllowed settings.now }
+        ensures { spec.Starts settings.now result }
+    {
+        let timeout = max(settings.min_timeout, 1_000_000);
+        Timer {
+            wait: Wait::Idle,
+            at: NEVER,
+            give_up_at: NEVER,
+            ack_at: NEVER,
+            unanswered: 0,
+            timeout,
+            probe_delay: timeout,
+            is_timing: false,
+            timed_end: 0,
+            timed_at: 0,
+            sent_at: 0,
+            challenge_at: 0,
+            syn_resent: false,
+            estimate: Estimate { smoothed: 0, variation: 0, is_measured: false },
+        }
+    }
+
+    /// When `due` next has something to do. It is `NEVER` if only a call or a segment can change anything.
+    #[inline(always)]
+    pub fn deadline(&self) -> u64
+        ensures { spec.IsNext self.now result }
+    {
+        earlier(self.at, earlier(self.give_up_at, self.ack_at))
+    }
+
+    /// What there is to do at `now`. Ask again once that is done.
+    #[inline(always)]
+    pub fn due(&self, now: u64) -> Due
+        requires { now < spec.latest }
+        ensures { spec.IsDue self.now now result }
+    {
+        if now < self.deadline() {
+            return Due::NotYet;
+        }
+        if self.give_up_at <= now {
+            return Due::GiveUp;
+        }
+        if self.at <= now {
+            return match self.wait {
+                Wait::Idle => Due::KeepAlive,
+                Wait::Flight => Due::Resend,
+                Wait::Shut => Due::Probe,
+                Wait::Linger => Due::Close,
+            };
+        }
+        Due::SendAck
+    }
+
+    /// Says what we wait for now. Call this after everything that may have changed it.
+    #[inline(always)]
+    pub fn wait_for(&mut self, now: u64, settings: &Settings, wait: Wait)
+        requires sound { spec.Sound settings.now self.old }
+        requires soon { now < spec.latest }
+        requires allowed { spec.IsAllowed settings.now }
+        ensures { spec.WaitsFor settings.now self.old now wait self.new }
+    {
+        match (self.wait, wait) {
+            (Wait::Idle, Wait::Idle) => {}
+            (Wait::Flight, Wait::Flight) => {}
+            (Wait::Shut, Wait::Shut) => {}
+            (Wait::Linger, Wait::Linger) => {}
+            _ => self.start(now, settings, wait),
+        }
+    }
+
+    /// Starts to wait anew. TIME-WAIT does this when the peer repeats its FIN.
+    pub fn start(&mut self, now: u64, settings: &Settings, wait: Wait)
+        requires sound { spec.Sound settings.now self.old }
+        requires soon { now < spec.latest }
+        requires allowed { spec.IsAllowed settings.now }
+        ensures { spec.StartsFor settings.now self.old now wait self.new }
+    {
+        self.wait = wait;
+        self.give_up_at = after(now, settings.user_timeout);
+        match wait {
+            Wait::Idle => {
+                self.at = after(now, settings.keep_alive);
+                self.give_up_at = NEVER;
+            }
+            Wait::Flight => self.at = now + self.timeout as u64,
+            Wait::Shut => {
+                self.probe_delay = self.timeout;
+                self.at = now + self.timeout as u64;
+            }
+            Wait::Linger => {
+                self.at = now + settings.time_wait as u64;
+                self.give_up_at = NEVER;
+            }
+        }
+    }
+
+    /// A segment with something new was sent, and `end` is the number behind it. Not for one that is sent again.
+    #[inline(always)]
+    pub fn sent(&mut self, now: u64, end: u32)
+        ensures { spec.Sends self.old now end self.new }
+    {
+        self.sent_at = now;
+        if !self.is_timing {
+            self.is_timing = true;
+            self.timed_end = end;
+            self.timed_at = now;
+        }
+    }
+
+    /// `ack` acknowledges something new. `echoed` is how long ago the segment was sent that its timestamp is from,
+    /// if there are timestamps. `wait_for` has to follow, in case nothing is in flight any more.
+    #[inline(always)]
+    pub fn acknowledged(&mut self, now: u64, settings: &Settings, ack: u32, echoed: Option<u64>)
+        requires sound { spec.Sound settings.now self.old }
+        requires soon { now < spec.latest }
+        requires allowed { spec.IsAllowed settings.now }
+        ensures { spec.Acknowledges settings.now self.old now ack echoed self.new }
+    {
+        let mut took = echoed;
+        if self.is_timing && ack.wrapping_sub(self.timed_end) < 2147483648 {
+            self.is_timing = false;
+            if let None = echoed {
+                took = Some(now.saturating_sub(self.timed_at));
+            }
+        }
+        if let Some(took) = took {
+            self.estimate.measure(if took < MAX_TIMEOUT as u64 { took as u32 } else { MAX_TIMEOUT });
+            self.timeout = self.estimate.timeout(settings.min_timeout);
+        } else if self.syn_resent {
+            self.timeout = max(settings.min_timeout, 3_000_000);
+        }
+        self.syn_resent = false;
+        match self.wait {
+            Wait::Flight => {
+                self.at = now + self.timeout as u64;
+                self.give_up_at = after(now, settings.user_timeout);
+            }
+            Wait::Shut => self.give_up_at = after(now, settings.user_timeout),
+            _ => {}
+        }
+    }
+
+    /// The peer has sent an acceptable segment, whatever is in it.
+    #[inline(always)]
+    pub fn heard(&mut self, now: u64, settings: &Settings)
+        requires sound { spec.Sound settings.now self.old }
+        requires soon { now < spec.latest }
+        requires allowed { spec.IsAllowed settings.now }
+        ensures { spec.Hears settings.now self.old now self.new }
+    {
+        match self.wait {
+            Wait::Idle => {
+                self.at = after(now, settings.keep_alive);
+                self.give_up_at = NEVER;
+            }
+            Wait::Shut => self.give_up_at = after(now, settings.user_timeout),
+            _ => {}
+        }
+    }
+
+    /// `Due::Resend` is done. `is_syn` says whether that was a SYN or a SYN-ACK.
+    pub fn resent(&mut self, now: u64, settings: &Settings, is_syn: bool)
+        requires sound { spec.Sound settings.now self.old }
+        requires soon { now < spec.latest }
+        ensures { spec.Resends settings.now self.old now is_syn self.new }
+    {
+        self.timeout = min(2 * self.timeout, MAX_TIMEOUT);
+        self.at = now + self.timeout as u64;
+        self.is_timing = false;
+        self.syn_resent = self.syn_resent || is_syn;
+    }
+
+    /// Something was sent again before the timer expired, by fast retransmit.
+    #[inline(always)]
+    pub fn resent_early(&mut self)
+        ensures { self.new ≡ spec.untimed self.old }
+    {
+        self.is_timing = false;
+    }
+
+    /// `Due::Probe` is done.
+    pub fn probed(&mut self, now: u64, settings: &Settings)
+        requires sound { spec.Sound settings.now self.old }
+        requires soon { now < spec.latest }
+        ensures { spec.Probes settings.now self.old now self.new }
+    {
+        self.probe_delay = min(2 * self.probe_delay, MAX_TIMEOUT);
+        self.at = now + self.probe_delay as u64;
+        self.is_timing = false;
+    }
+
+    /// `Due::KeepAlive` is done.
+    pub fn kept_alive(&mut self, now: u64, settings: &Settings)
+        requires sound { spec.Sound settings.now self.old }
+        requires soon { now < spec.latest }
+        requires allowed { spec.IsAllowed settings.now }
+        ensures { spec.KeepsAlive settings.now self.old now self.new }
+    {
+        self.at = after(now, settings.keep_alive);
+        if self.give_up_at == NEVER {
+            self.give_up_at = after(now, settings.user_timeout);
+        }
+    }
+
+    /// `len` bytes of text came in order, so an ACK has to go out sometime. `mss` is the longest text that the peer
+    /// sends in a segment.
+    #[inline(always)]
+    pub fn received(&mut self, now: u64, settings: &Settings, len: u32, mss: u32)
+        requires sound { spec.Sound settings.now self.old }
+        requires soon { now < spec.latest }
+        requires allowed { spec.IsAllowed settings.now }
+        ensures { spec.Receives settings.now self.old now len mss self.new }
+    {
+        self.unanswered = self.unanswered.saturating_add(len);
+        let delay = if self.unanswered > mss { 0 } else { settings.ack_delay as u64 };
+        self.ack_at = earlier(self.ack_at, now + delay);
+    }
+
+    /// An ACK has to go out at once.
+    #[inline(always)]
+    pub fn ack_now(&mut self, now: u64)
+        ensures { self.new ≡ spec.with_ack_at self.old (spec.min self.old.ack_at now) }
+    {
+        self.ack_at = earlier(self.ack_at, now);
+    }
+
+    /// A segment with the current ACK was sent, with text or without.
+    #[inline(always)]
+    pub fn ack_sent(&mut self)
+        ensures { self.new ≡ spec.answered self.old }
+    {
+        self.unanswered = 0;
+        self.ack_at = NEVER;
+    }
+
+    /// Whether nothing new was sent for longer than RTO, so that `Congestion::restart` is called for before new text.
+    #[inline(always)]
+    pub fn is_stale(&self, now: u64) -> bool
+        ensures { result ≡ spec.is_stale self.now now }
+    {
+        now.saturating_sub(self.sent_at) > self.timeout as u64
+    }
+
+    /// Whether `Reply::Challenge` may be sent. It may once a second.
+    pub fn may_challenge(&mut self, now: u64) -> bool
+        requires { now < spec.latest }
+        ensures { spec.Challenges self.old now self.new result }
+    {
+        if now < self.challenge_at {
+            return false;
+        }
+        self.challenge_at = now + 1_000_000;
+        true
+    }
+}

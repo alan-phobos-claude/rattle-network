@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+
+//! The timers and congestion control by C's calling convention. `compare/src/timer.rs` says what the numbers are.
+
+use ::tcp::congestion::{Congestion, Phase};
+use ::tcp::timer::{Due, NEVER, Settings, Timer, Wait, needed};
+
+#[derive(Clone, Copy)]
+pub struct Both {
+    timer: Timer,
+    congestion: Congestion,
+}
+
+fn option(n: u64) -> Option<u64> {
+    if n == NEVER { None } else { Some(n) }
+}
+
+fn wait(n: u64) -> Wait {
+    match n {
+        0 => Wait::Idle,
+        1 => Wait::Flight,
+        2 => Wait::Shut,
+        _ => Wait::Linger,
+    }
+}
+
+fn wait_number(wait: Wait) -> u64 {
+    match wait {
+        Wait::Idle => 0,
+        Wait::Flight => 1,
+        Wait::Shut => 2,
+        Wait::Linger => 3,
+    }
+}
+
+/// `both` has 256 bytes. The call 0 writes it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_timer(
+    both: *mut Both, call: u32, now: u64, settings: *const [u64; 5], args: *const [u64; 4], out: *mut [u64; 16],
+) {
+    let s = unsafe { *settings };
+    let settings = Settings {
+        min_timeout: (s[0] % 4294967296) as u32,
+        ack_delay: (s[1] % 4294967296) as u32,
+        time_wait: (s[2] % 4294967296) as u32,
+        user_timeout: option(s[3]),
+        keep_alive: option(s[4]),
+    };
+    let args = unsafe { *args };
+    let (a, b) = ((args[0] % 4294967296) as u32, (args[1] % 4294967296) as u32);
+    let mut o = [0u64; 16];
+    if call == 0 {
+        let new = Both { timer: Timer::new(&settings), congestion: Congestion::new(a != 0, (b % 65536) as u16) };
+        unsafe { *both = new };
+    }
+    let mut it = unsafe { *both };
+    let t = &mut it.timer;
+    let c = &mut it.congestion;
+    match call {
+        0 => {}
+        1 => {
+            o[0] = match t.due(now) {
+                Due::NotYet => 0,
+                Due::GiveUp => 1,
+                Due::Resend => 2,
+                Due::Probe => 3,
+                Due::KeepAlive => 4,
+                Due::Close => 5,
+                Due::SendAck => 6,
+            };
+        }
+        2 => t.wait_for(now, &settings, wait(args[0])),
+        3 => t.start(now, &settings, wait(args[0])),
+        4 => t.sent(now, a),
+        5 => t.acknowledged(now, &settings, a, option(args[1])),
+        6 => t.heard(now, &settings),
+        7 => t.resent(now, &settings, a != 0),
+        8 => t.resent_early(),
+        9 => t.probed(now, &settings),
+        10 => t.kept_alive(now, &settings),
+        11 => t.received(now, &settings, a, b),
+        12 => t.ack_now(now),
+        13 => t.ack_sent(),
+        14 => o[0] = t.may_challenge(now) as u64,
+        15 => o[0] = wait_number(needed(args[0] != 0, args[1] != 0, args[2] != 0, args[3] != 0)),
+        20 => o[0] = c.acknowledged(a, b) as u64,
+        21 => o[0] = c.duplicate(a) as u64,
+        22 => c.timed_out(a),
+        23 => {
+            o[0] = c.place(a) as u64;
+            o[1] = c.room(a, b) as u64;
+        }
+        24 => c.resent(a),
+        25 => c.restart(),
+        _ => c.syn_resent(),
+    }
+    o[2] = t.deadline();
+    o[3] = t.timeout as u64;
+    o[4] = wait_number(t.wait);
+    o[5] = t.probe_delay as u64;
+    o[6] = c.window as u64;
+    o[7] = c.threshold as u64;
+    o[8] = match c.phase {
+        Phase::Open => 0,
+        Phase::Guarded => 1,
+        Phase::Recovery => 2,
+        Phase::Loss => 3,
+    };
+    o[9] = c.recover as u64;
+    o[10] = c.again as u64;
+    o[11] = t.is_stale(now) as u64;
+    unsafe {
+        *both = it;
+        *out = o;
+    }
+}
+
+/// What a sender does for each segment that it sends and gets acknowledged, and then what a receiver does for each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_timer_run(both: *mut Both, is_sender: u32, count: u32) -> u64 {
+    let settings = Settings { min_timeout: 1_000_000, ack_delay: 10_000, time_wait: 60_000_000, user_timeout: None, keep_alive: None };
+    let mut it = unsafe { *both };
+    let mut now = 1_000_000;
+    let mut end = 0u32;
+    let mut sum = 0u64;
+    for _ in 0..count {
+        now += 1;
+        if is_sender != 0 {
+            sum += it.congestion.room(0, 65535) as u64;
+            sum += it.congestion.place(0) as u64;
+            end = end.wrapping_add(1460);
+            it.timer.sent(now, end);
+            it.timer.wait_for(now, &settings, needed(false, true, false, false));
+            it.congestion.acknowledged(1460, 0);
+            it.timer.acknowledged(now, &settings, end, None);
+            it.timer.wait_for(now, &settings, needed(false, false, false, false));
+        } else {
+            it.timer.heard(now, &settings);
+            it.timer.received(now, &settings, 1460, 1460);
+            if let Due::SendAck = it.timer.due(now) {
+                it.timer.ack_sent();
+                sum += 1;
+            }
+        }
+    }
+    unsafe { *both = it };
+    sum
+}

@@ -1,0 +1,167 @@
+-- SPDX-License-Identifier: MIT
+
+-- Congestion control by RFC 5681 and RFC 6582, with the initial window of RFC 6928.
+--
+-- All amounts are sequence numbers from SND.UNA on. `flight` is SND.NXT - SND.UNA, the RFCs' FlightSize.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use ◌≢◌
+from Rattle.tcp.types use Guarded, Loss, Open, Recovery, congestion-Congestion as Congestion, congestion-Phase as Phase
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Path use ◌≡◌
+
+abbrev pub min : ℕ → ℕ → ℕ
+min a b = cond (ltb a b) a b
+
+abbrev pub max : ℕ → ℕ → ℕ
+max a b = cond (ltb a b) b a
+
+-- The largest window that a peer can offer, and one more for a FIN.
+abbrev pub largest_window : ℕ
+largest_window = 1073725440
+
+abbrev pub largest_flight : ℕ
+largest_flight = 1073725441
+
+-- RFC 6928, 2: IW = min (10*MSS, max (2*MSS, 14600)).
+abbrev pub initial_window : (mss : ℕ) → ℕ
+initial_window mss = min (10 * mss) (max (2 * mss) 14600)
+
+-- RFC 5681, equation (4): ssthresh = max (FlightSize / 2, 2*SMSS).
+abbrev pub halved : (flight mss : ℕ) → ℕ
+halved flight mss = max (flight / 2) (2 * mss)
+
+abbrev pub is_loss : Phase → Bool
+is_loss Loss = true
+is_loss Open = false
+is_loss Guarded = false
+is_loss Recovery = false
+
+-- cwnd is always at least one segment, and ssthresh at least two.
+pub record Sound (c : Congestion) : Type 0 where
+  pub mss : (0 < c.mss) × (c.mss ≤ 65535)
+  pub window : (c.mss ≤ c.window) × (c.window ≤ largest_window)
+  pub threshold : (2 * c.mss ≤ c.threshold) × (c.threshold ≤ largest_window)
+  pub counted : c.counted ≤ largest_window
+  pub duplicates : c.duplicates < 3
+  pub recover : c.recover ≤ largest_flight
+  pub again : c.phase ≡ Loss → c.again ≤ c.recover
+
+-- What no event changes.
+abbrev pub Same : Congestion → Congestion → Type 0
+Same old new = (new.is_on ≡ old.is_on) × (new.mss ≡ old.mss)
+
+pub record Starts (limits : Bool) (smss : ℕ) (c : Congestion) : Type 0 where
+  pub sound : Sound c
+  pub is_on : c.is_on ≡ limits
+  pub mss : c.mss ≡ smss
+  pub phase : c.phase ≡ Open
+  pub window : c.window ≡ initial_window smss
+  -- "The initial value of ssthresh SHOULD be set arbitrarily high".
+  pub threshold : c.threshold ≡ largest_window
+
+-- Only cwnd changes. RFC 5681, 3.1, for a lost SYN, and 4.1, after an idle time: RW = min(IW,cwnd).
+pub record Shrinks (old new : Congestion) (cwnd : ℕ) : Type 0 where
+  pub sound : Sound new
+  pub same : Same old new × (new.phase ≡ old.phase) × (new.threshold ≡ old.threshold) × (new.recover ≡ old.recover)
+      × (new.again ≡ old.again) × (new.duplicates ≡ old.duplicates) × (new.is_repeated ≡ old.is_repeated)
+  pub window : new.window ≡ cwnd
+
+-- RFC 5681, 3.1, for an ACK of `count` new bytes.
+pub record Grows (old : Congestion) (count : ℕ) (new : Congestion) : Type 0 where
+  -- Equation (2): cwnd += min (N, SMSS).
+  pub slow_start : old.window < old.threshold
+      → (new.window ≡ min (old.window + min count old.mss) largest_window) × (new.counted ≡ old.counted)
+  -- "When the number of bytes acknowledged reaches cwnd, then cwnd can be incremented by up to SMSS bytes."
+  pub avoidance : old.threshold ≤ old.window → old.counted + count < old.window
+      → (new.window ≡ old.window) × (new.counted ≡ old.counted + count)
+  pub avoidance_grows : old.threshold ≤ old.window → old.window ≤ old.counted + count
+      → (new.window ≡ min (old.window + old.mss) largest_window) × (new.counted ≡ 0)
+  pub sound : Sound new
+  pub same : Same old new × (new.phase ≡ old.phase) × (new.threshold ≡ old.threshold) × (new.recover ≡ old.recover)
+      × (new.again ≡ old.again) × (new.duplicates ≡ old.duplicates) × (new.is_repeated ≡ old.is_repeated)
+
+-- After `count` > 0 new sequence numbers, with `flight` left. `resend` is whether to send the segment at SND.UNA again.
+pub record Acknowledges (old : Congestion) (count flight : ℕ) (new : Congestion) (resend : Bool) : Type 0 where
+  pub sound : Sound new
+  pub same : Same old new × (new.threshold ≡ old.threshold) × (new.duplicates ≡ 0) × (new.is_repeated ≡ false)
+  pub recover : old.phase ≢ Open → new.recover ≡ old.recover - count
+  -- Outside of fast recovery the window grows, also while lost segments are sent again.
+  pub slow_start : old.phase ≢ Recovery → old.window < old.threshold
+      → new.window ≡ min (old.window + min count old.mss) largest_window
+  pub avoidance : old.phase ≢ Recovery → old.threshold ≤ old.window
+      → new.window ≡ cond (ltb (old.counted + count) old.window) old.window (min (old.window + old.mss) largest_window)
+  -- RFC 6582, 3.2, step 3. Full acknowledgments: cwnd = min (ssthresh, max(FlightSize, SMSS) + SMSS).
+  pub full : old.phase ≡ Recovery → old.recover ≤ count
+      → (new.window ≡ min old.threshold (max flight old.mss + old.mss)) × (resend ≡ false)
+  -- Partial ones: "retransmit the first unacknowledged segment. Deflate the congestion window by the amount of new
+  -- data acknowledged. If the partial ACK acknowledges at least one SMSS of new data, then add back SMSS bytes".
+  pub partial : old.phase ≡ Recovery → count < old.recover
+      → (new.window ≡ max old.mss (old.window - count + cond (ltb count old.mss) 0 old.mss)) × (resend ≡ true)
+      × (new.phase ≡ Recovery)
+  pub quiet : old.phase ≢ Recovery → resend ≡ false
+  -- After a loss, duplicate ACKs count again only once an ACK "covers more than 'recover'" (step 2).
+  pub ordinary : old.phase ≡ Open → new.phase ≡ Open
+  pub over : old.phase ≢ Open → old.recover < count → new.phase ≡ Open
+  pub guarded : old.phase ≢ Open → old.recover ≡ count → new.phase ≡ Guarded
+  pub still : old.phase ≢ Open → count < old.recover → new.phase ≡ old.phase
+  -- What was sent again stays so, less what is now acknowledged.
+  pub again : old.phase ≡ Loss → count < old.recover → new.again ≡ old.again - count
+
+-- After a duplicate ACK.
+pub record Repeats (old : Congestion) (flight : ℕ) (new : Congestion) (resend : Bool) : Type 0 where
+  pub sound : Sound new
+  pub same : Same old new
+  -- RFC 5681, 3.2, step 1 (without limited transmit): two of them change nothing.
+  pub first : old.phase ≡ Open → old.duplicates < 2
+      → (new.duplicates ≡ old.duplicates + 1) × (new.phase ≡ Open) × (new.window ≡ old.window)
+      × (new.threshold ≡ old.threshold) × (new.counted ≡ old.counted) × (resend ≡ false)
+  -- Steps 2 and 3: "When the third duplicate ACK is received, a TCP MUST set ssthresh to no more than the value given
+  -- in equation (4)". "The lost segment starting at SND.UNA MUST be retransmitted and cwnd set to ssthresh plus 3*SMSS".
+  pub third : old.phase ≡ Open → old.duplicates ≡ 2
+      → (new.phase ≡ Recovery) × (new.recover ≡ flight) × (new.threshold ≡ halved flight old.mss)
+      × (new.window ≡ min (halved flight old.mss + 3 * old.mss) largest_window) × (resend ≡ true)
+  -- Step 4: "For each additional duplicate ACK received, cwnd MUST be incremented by SMSS."
+  pub more : old.phase ≡ Recovery
+      → (new.window ≡ min (old.window + old.mss) largest_window) × (new.phase ≡ Recovery)
+      × (new.recover ≡ old.recover) × (new.threshold ≡ old.threshold) × (resend ≡ false)
+  -- RFC 6582, 3.2, step 2: these may be from segments that were sent twice.
+  pub ignored : old.phase ≢ Open → old.phase ≢ Recovery → (new ≡ old) × (resend ≡ false)
+
+-- RFC 5681, 3.1, when the retransmission timer expires.
+pub record TimesOut (old : Congestion) (flight : ℕ) (new : Congestion) : Type 0 where
+  pub sound : Sound new
+  pub same : Same old new
+  pub threshold : old.is_repeated ≡ false → new.threshold ≡ halved flight old.mss
+  -- "When the segment has already been retransmitted at least once, the value of ssthresh is held constant."
+  pub held : old.is_repeated ≡ true → new.threshold ≡ old.threshold
+  pub is_repeated : new.is_repeated ≡ true
+  -- "cwnd MUST be set to no more than the loss window, LW, which equals 1 full-sized segment".
+  pub window : new.window ≡ old.mss
+  -- All of the flight is presumed lost, and none of it sent again yet.
+  pub phase : (new.phase ≡ Loss) × (new.recover ≡ flight) × (new.again ≡ 0) × (new.duplicates ≡ 0)
+
+-- After a timeout, the flight is sent again from its start, and then comes new text.
+abbrev pub place : Congestion → (flight : ℕ) → ℕ
+place c flight = cond (is_loss c.phase && ltb c.again c.recover) c.again flight
+
+-- What may be sent from `place` on.
+pub record Allows (c : Congestion) (flight rwnd room : ℕ) : Type 0 where
+  -- Never beyond the peer's window.
+  pub peer : 0 < room → place c flight + room ≤ rwnd
+  -- "At any given time, a TCP MUST NOT send data with a sequence number higher than the sum of the highest
+  -- acknowledged sequence number and the minimum of cwnd and rwnd."
+  pub window : 0 < room → c.is_on ≡ true → place c flight + room ≤ c.window
+  -- What is sent again ends where the flight did.
+  pub again : c.phase ≡ Loss → c.again < c.recover → c.again + room ≤ c.recover
+  -- And nothing else holds it back.
+  pub most : (more : ℕ) → place c flight + more ≤ rwnd → (c.is_on ≡ true → place c flight + more ≤ c.window)
+      → (c.phase ≡ Loss → c.again < c.recover → c.again + more ≤ c.recover) → more ≤ room
+
+pub record Resends (old : Congestion) (count : ℕ) (new : Congestion) : Type 0 where
+  pub sound : Sound new
+  pub again : new.again ≡ old.again + count
+  pub same : Same old new × (new.phase ≡ old.phase) × (new.window ≡ old.window) × (new.threshold ≡ old.threshold)
+      × (new.counted ≡ old.counted) × (new.recover ≡ old.recover) × (new.duplicates ≡ old.duplicates)
+      × (new.is_repeated ≡ old.is_repeated)

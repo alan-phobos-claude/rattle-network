@@ -9,6 +9,7 @@ mod buffers;
 mod smoltcp_checksum;
 mod state;
 mod tcp;
+mod timer;
 mod transport;
 
 use smoltcp::phy::ChecksumCapabilities;
@@ -255,11 +256,13 @@ fn main() {
         tcp::test();
         buffers::test();
         state::test();
+        timer::test();
     }
     if what.as_deref() != Some("test") {
         bench();
         transport::bench();
         tcp::bench();
         state::bench();
+        timer::bench();
     }
 }

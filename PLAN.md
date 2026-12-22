@@ -15,7 +15,8 @@ As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 |---|---|
 | `wire/`: checksum, IPv4, IPv6, UDP and TCP headers | Proved, and tested against smoltcp 0.14.0 |
 | `tcp/`: sequence numbers, send buffer, receive buffer with reassembly, connection states | Proved, and tested against smoltcp 0.14.0 |
-| `tcp/`: timers and retransmission, congestion control, the step that joins it all | Not started |
+| `tcp/`: timers and retransmission, congestion control (NewReno) | Proved, and tested in smoltcp's scenarios and over a simulated network with loss |
+| `tcp/`: the step that joins it all | Not started |
 | UDP sockets, IP fragments, ARP, ICMP, neighbor discovery, Ethernet, the interface, drivers | Not started |
 | The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Can't be measured before there is a whole stack. `compare/stack` has smoltcp's side |
 
@@ -122,7 +123,7 @@ Proofs cover the implementation against the spec. Tests cover the spec against r
 
 ## 7. Design: the TCP state machine (M4)
 
-`seq`, `ring`, `send`, `receive` and `state` are written and proved, and the rest is not started. The
+`seq`, `ring`, `send`, `receive`, `state`, `timer` and `congestion` are written and proved, and `step` is not started. The
 wire formats that it needs are done: the TCP header with its options, and the checksum over an IPv4 or IPv6 pseudo-header.
 
 **IP versions.** The state machine never looks at an address. It gets segments that `wire::tcp::parse` accepted, and
@@ -147,8 +148,8 @@ and what the options agreed on. SND.WL2, ISS and IRS are only in the spec, since
 | `ring` (done) | Copies to and from the caller's ring of bytes, for `send` and `receive` | Each byte lands where a read finds it, and no other changes |
 | `send` (done) | The send buffer, and what an ACK frees, by `seq::acked`. The caller says how much to send next | SND.UNA ≤ SND.NXT, both inside the buffer. Every segment carries the application's bytes for its sequence numbers |
 | `receive` (done) | The receive buffer and reassembly, with a fixed number of gaps. `seq::part` says what to copy and where | P6: what the application gets is a prefix of the peer's stream (`gets-prefix`). P7: nothing is stored beyond the window, whose end never moves back |
-| `timer` | RTO (RFC 6298), zero-window probes, TIME-WAIT | P9: while data is unacknowledged a timer is set, and the RTO stays between its bounds |
-| `congestion` | NewReno (M5) | Only that it never widens what the peer's window allows |
+| `timer` (done) | RTO (RFC 6298), zero-window probes, delayed ACKs, TIME-WAIT, keep-alive, the user timeout, and a limit on challenge ACKs | P9: while anything is in flight, or waits for a window, a timer runs and expires within a minute (`kept` in `tcp/lemmas/Timer.antt`). RTO stays between its bounds, and no text waits 500 ms for its ACK |
+| `congestion` (done) | Slow start, congestion avoidance, fast retransmit and NewReno's fast recovery, or none of its limits. What to send again after a timeout | Each rule of RFC 5681 and 6582 as they give it. It never widens what the peer's window allows, and cwnd is never less than one segment |
 | `step` | The step itself, which calls the others | The invariant that joins them holds after every step |
 
 **The spec.** `tcp/specs` has a relation for the step, since the RFC leaves choices open (when to acknowledge, how much to send). It
@@ -178,6 +179,15 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 - An ACK older than SND.UNA changes no window but moves SND.WL1, which could otherwise fall 2^31 behind.
 - A FIN behind a gap isn't remembered, so the peer sends it again. smoltcp does the same.
 - Timestamps are agreed on, and PAWS (RFC 7323, 5) is still missing.
+
+**Where `timer` and `congestion` had to choose.**
+- Times are microseconds in 64 bits. Milliseconds would make every round trip in a data center 0.
+- RTO is 1 s to 60 s, like smoltcp's. The minimum is a setting, as Linux has 200 ms.
+- SND.NXT never moves back. A fast retransmit sends one segment from SND.UNA. After a timeout, `congestion` goes through
+  the flight once more from SND.UNA, as cwnd allows, and what the peer acknowledges meanwhile is skipped.
+- A window of 0 is probed on the persist timer also while something is in flight.
+- The user timeout counts from the peer's last progress, or its last answer to a probe. An idle connection has none.
+- Limited transmit (RFC 3042), SACK and undoing a spurious timeout are still missing.
 
 **The goal** is smoltcp's bandwidth, round-trip time and packet rate in `compare/stack`, or better. So the data path
 copies a byte at most twice from application to application on each side, and allocates nothing.

@@ -5,6 +5,7 @@
 mod buffers;
 mod state;
 mod tcp;
+mod timer;
 mod transport;
 
 use core::slice::from_raw_parts;
