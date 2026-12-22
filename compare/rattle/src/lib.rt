@@ -3,6 +3,7 @@
 //! The wire crate for `compare`, by C's calling convention. It is unproved, since foreign code calls it.
 
 mod buffers;
+mod endpoint;
 mod state;
 mod tcp;
 mod timer;

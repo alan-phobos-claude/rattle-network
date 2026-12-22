@@ -81,6 +81,12 @@ impl Receive {
         more
     }
 
+    /// Forgets the bytes that came too early, since they turn out to be behind the stream's end.
+    pub fn forget(&mut self) {
+        self.has_runs = false;
+        self.runs = [Run { at: 0, len: 0 }; 4];
+    }
+
     /// What the application can read, in up to two parts. It calls `consume` when it is done with them.
     #[inline(always)]
     pub fn readable<'a>(&self, ring: &'a [u8]) -> (&'a [u8], &'a [u8])

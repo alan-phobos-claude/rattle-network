@@ -1,0 +1,747 @@
+// SPDX-License-Identifier: MIT
+
+//! One end of a TCP connection: the states, the buffers, the timers and congestion control as one.
+//!
+//! It does no IO. The caller gives it the segments that arrive and the time. After these and after what the user does,
+//! it calls `next` for the segments to send until there are none. Then nothing happens before `deadline`. The bytes of both buffers are in
+//! rings that the caller keeps and passes to each call, and that never change their sizes.
+
+use crate::congestion::{Congestion, Phase};
+use crate::receive::Receive;
+use crate::send::Send;
+use crate::state::{self, Connection, Control, Outcome, Reply, State, Terms};
+use crate::timer::{Due, NEVER, Settings, Timer, Wait, needed};
+use wire::tcp::{Header, NO_OPTIONS};
+
+/// What many connections may share.
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub timers: Settings,
+    /// The longest text that a packet has room for in either direction, without TCP options.
+    pub mss: u16,
+    /// What the peer takes if it doesn't say: 536 for IPv4 and 1220 for IPv6.
+    pub usual_mss: u16,
+    /// Whether to offer timestamps (RFC 7323).
+    pub timestamps: bool,
+    /// Whether cwnd limits what is sent.
+    pub is_congestion_on: bool,
+    /// Whether a short segment waits while something is in flight (RFC 9293, 3.7.4).
+    pub nagle: bool,
+}
+
+/// What to send before anything else.
+#[derive(Clone, Copy)]
+pub enum Answer {
+    Nothing,
+    /// The SYN, or the SYN-ACK.
+    Syn,
+    /// A RST.
+    Refusal(Reply),
+}
+
+/// RFC 7323's timestamps. Ours count 1024 microseconds each.
+#[derive(Clone, Copy)]
+pub struct Stamps {
+    pub is_on: bool,
+    /// What ours count from.
+    pub base: u32,
+    /// TS.Recent, and when we got it.
+    pub recent: u32,
+    pub recent_at: u64,
+    /// Last.ACK.sent
+    pub acked: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Endpoint {
+    pub connection: Connection,
+    pub send: Send,
+    pub receive: Receive,
+    pub congestion: Congestion,
+    pub timer: Timer,
+    /// The end of the largest window that we have offered.
+    pub edge: u32,
+    pub answer: Answer,
+    /// Whether the segment at SND.UNA has to be sent again at once.
+    pub resend: bool,
+    pub stamps: Stamps,
+}
+
+/// A segment to send. Its text is what `Send::segment` or `Send::copy` gives for `offset` and `count`.
+#[derive(Clone, Copy)]
+pub struct Segment {
+    pub control: Control,
+    pub fin: bool,
+    pub window: u16,
+    pub mss: Option<u16>,
+    pub window_scale: Option<u8>,
+    pub timestamps: Option<(u32, u32)>,
+    pub offset: u32,
+    pub count: u32,
+}
+
+/// What a segment brought about.
+#[derive(Clone, Copy)]
+pub struct Notices {
+    /// How many more bytes can be read.
+    pub readable: u32,
+    /// How many more bytes there is room to write.
+    pub acked: u32,
+    pub connected: bool,
+    /// The peer sends nothing more.
+    pub peer_closed: bool,
+    pub reset: bool,
+    pub closed: bool,
+}
+
+const QUIET: Notices =
+    Notices { readable: 0, acked: 0, connected: false, peer_closed: false, reset: false, closed: false };
+
+#[inline(always)]
+fn min(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+/// Our clock for timestamps.
+#[inline(always)]
+fn ticks(now: u64) -> u32 {
+    (now / 1024 % 4294967296) as u32
+}
+
+/// The least shift count with which a header can say `size`.
+fn scale_for(size: u32) -> u8 {
+    let mut scale: u8 = 0;
+    'scale: while scale < 14 && size >> (scale as u32) > 65535 {
+        scale += 1;
+    }
+    scale
+}
+
+fn offer(config: &Config, size: u32) -> Terms {
+    Terms {
+        mss: config.usual_mss,
+        send_scale: 0,
+        receive_scale: scale_for(size),
+        sack: false,
+        timestamps: config.timestamps,
+    }
+}
+
+/// The longest text that we send in a segment: what the peer takes and what fits, less the options (RFC 9293, 3.7.1).
+fn longest(config: &Config, terms: &Terms) -> u16 {
+    let mss = if terms.mss < config.mss { terms.mss } else { config.mss };
+    let mss = if terms.timestamps { mss.saturating_sub(12) } else { mss };
+    if mss == 0 { 1 } else { mss }
+}
+
+/// A RST, or nothing.
+pub fn refusal(reply: Reply) -> Option<Segment> {
+    let control = match reply {
+        Reply::Reset(sequence) => Control { sequence, acknowledgment: 0, syn: false, ack: false, rst: true },
+        Reply::ResetAck(acknowledgment) => Control { sequence: 0, acknowledgment, syn: false, ack: true, rst: true },
+        _ => return None,
+    };
+    Some(Segment { control, fin: false, window: 0, mss: None, window_scale: None, timestamps: None, offset: 0, count: 0 })
+}
+
+/// The window for a header, in units of `2^scale` bytes.
+///
+/// `room` bytes are free, and `promised` of them were offered already. The window grows only by `step` or more, so
+/// that the peer sends no tiny segments (RFC 9293, 3.8.6.2.2). It ends no earlier than before, unless what is
+/// free ends less than one unit behind that, so that a header can't say it.
+#[inline(always)]
+fn window(room: u32, promised: u32, step: u32, scale: u32) -> u16 {
+    let wanted = if room - promised >= step { room } else { promised };
+    let units = wanted >> scale;
+    let said = units << scale;
+    let units = if said < promised && room - said >= 1 << scale { units + 1 } else { units };
+    if units < 65535 { units as u16 } else { 65535 }
+}
+
+impl Segment {
+    /// The wire's header for it.
+    #[inline(always)]
+    pub fn header(&self, source_port: u16, destination_port: u16) -> Header {
+        let mut options = NO_OPTIONS;
+        options.mss = self.mss;
+        options.window_scale = self.window_scale;
+        options.timestamps = self.timestamps;
+        let mss = if self.mss.is_some() { 4 } else { 0 };
+        let scale = if self.window_scale.is_some() { 4 } else { 0 };
+        let times = if self.timestamps.is_some() { 12 } else { 0 };
+        Header {
+            source_port,
+            destination_port,
+            sequence: self.control.sequence,
+            acknowledgment: self.control.acknowledgment,
+            header_len: 20 + mss + scale + times,
+            cwr: false,
+            ece: false,
+            urg: false,
+            ack: self.control.ack,
+            psh: self.count != 0,
+            rst: self.control.rst,
+            syn: self.control.syn,
+            fin: self.fin,
+            window: self.window,
+            urgent: 0,
+            options: Some(options),
+        }
+    }
+}
+
+impl Endpoint {
+    fn start(config: &Config, now: u64, connection: Connection, iss: u32, base: u32) -> Endpoint {
+        let mut timer = Timer::new(&config.timers);
+        timer.start(now, &config.timers, Wait::Flight);
+        Endpoint {
+            connection,
+            send: Send::new(iss.wrapping_add(1)),
+            receive: Receive::new(connection.expected),
+            congestion: Congestion::new(config.is_congestion_on, longest(config, &connection.terms)),
+            timer,
+            edge: connection.expected.wrapping_add(min(connection.receive_window, 65535)),
+            answer: Answer::Syn,
+            resend: false,
+            stamps: Stamps { is_on: false, base, recent: 0, recent_at: now, acked: connection.expected },
+        }
+    }
+
+    /// Opens a connection. `incoming` is the size of the ring for what is received. `iss` is the initial sequence
+    /// number and `base` what our timestamps count from, and both should be hard to guess (RFC 6528).
+    pub fn connect(config: &Config, now: u64, incoming: usize, iss: u32, base: u32) -> Endpoint {
+        let size = incoming as u32;
+        Endpoint::start(config, now, Connection::open(iss, size, offer(config, size)), iss, base)
+    }
+
+    /// What a listener makes of a segment with `len` bytes of text: a new connection, or maybe a RST to send.
+    pub fn accept(
+        config: &Config, now: u64, incoming: usize, iss: u32, base: u32, header: &Header, len: u32,
+    ) -> Result<Endpoint, Option<Segment>> {
+        let size = incoming as u32;
+        match state::listen(size, offer(config, size), iss, header, len) {
+            Err(reply) => Err(refusal(reply)),
+            Ok(connection) => {
+                let mut endpoint = Endpoint::start(config, now, connection, iss, base);
+                endpoint.stamps = learned(endpoint.stamps, now, &connection.terms, header);
+                Ok(endpoint)
+            }
+        }
+    }
+
+    /// SND.NXT - SND.UNA
+    #[inline(always)]
+    fn flight(&self) -> u32 {
+        self.connection.next.wrapping_sub(self.connection.unacked)
+    }
+
+    /// Whether the user has closed, and our FIN waits or is in flight.
+    #[inline(always)]
+    fn has_closed(&self) -> bool {
+        matches!(self.connection.state, State::FinWait1 | State::Closing | State::LastAck)
+    }
+
+    // ---- What the user does
+
+    /// Takes as much of `text` as there is room for, and gives how much that was. It is 0 after `close`.
+    #[inline(always)]
+    pub fn write(&mut self, outgoing: &mut [u8], text: &[u8]) -> usize {
+        match self.connection.state {
+            State::Established | State::CloseWait | State::SynSent | State::SynReceived => self.send.write(outgoing, text),
+            _ => 0,
+        }
+    }
+
+    /// The bytes that can be read, in up to two parts.
+    #[inline(always)]
+    pub fn readable<'a>(&self, incoming: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+        self.receive.readable(incoming)
+    }
+
+    /// The user is done with the first `count` bytes of `readable`.
+    #[inline(always)]
+    pub fn consume(&mut self, incoming: usize, count: u32) {
+        self.receive.consume(incoming, count);
+        self.connection.freed(count);
+    }
+
+    /// Moves what can be read to `out`, as far as it fits, and gives how much that was.
+    #[inline(always)]
+    pub fn read(&mut self, incoming: &[u8], out: &mut [u8]) -> usize {
+        let count = self.receive.read(incoming, out);
+        self.connection.freed(count as u32);
+        count
+    }
+
+    /// Nothing more will be written. The FIN goes out behind all text.
+    pub fn close(&mut self) {
+        self.connection.close();
+    }
+
+    /// Gives the connection up. `next` has a RST for the peer.
+    pub fn abort(&mut self) {
+        self.answer = Answer::Refusal(self.connection.abort());
+    }
+
+    #[inline(always)]
+    pub fn is_closed(&self) -> bool {
+        matches!(self.connection.state, State::Closed)
+    }
+
+    /// When `next` may have something to send, if nothing else happens before.
+    #[inline(always)]
+    pub fn deadline(&self) -> u64 {
+        if self.is_closed() { NEVER } else { self.timer.deadline() }
+    }
+
+    // ---- What arrives
+
+    /// A segment arrives, whose text goes to the ring `incoming`. `outgoing` is the size of the other ring.
+    #[inline(always)]
+    pub fn arrives(
+        &mut self, config: &Config, now: u64, outgoing: usize, incoming: &mut [u8], header: &Header, text: &[u8],
+    ) -> Notices {
+        if self.stamps.is_on && !self.is_current(now, header) {
+            return QUIET;
+        }
+        let len = text.len() as u32;
+        let unacked = self.connection.unacked;
+        let window = self.connection.send_window;
+        let was_opening = !self.connection.syn_acked;
+        let was_new = matches!(self.connection.state, State::SynSent);
+        let out = self.connection.arrives(header, len);
+        if was_new {
+            self.opens(config, now, header);
+        }
+        let mut readable = 0;
+        if out.part.keep != 0 {
+            readable = self.take(incoming, header.sequence, text, &out);
+        }
+        let count = self.connection.unacked.wrapping_sub(unacked);
+        if count != 0 {
+            self.progress(config, now, outgoing, header, count, out.acked, was_opening);
+        } else if len == 0 && window == self.connection.send_window && self.flight() != 0 {
+            self.repeated(header, &out);
+        }
+        if self.stamps.is_on && self.stamps.acked.wrapping_sub(header.sequence) <= len {
+            self.remember(now, header, &out);
+        }
+        self.answers(config, now, &out, readable);
+        Notices {
+            readable,
+            acked: out.acked,
+            connected: out.connected,
+            peer_closed: out.peer_closed,
+            reset: out.reset,
+            closed: out.closed,
+        }
+    }
+
+    /// PAWS (RFC 7323, 5.3). A segment without the timestamps that we agreed on is dropped (3.2), and an old one gets an
+    /// ACK. A RST needs none.
+    fn is_current(&mut self, now: u64, header: &Header) -> bool {
+        if header.rst {
+            return true;
+        }
+        let Some(options) = &header.options else {
+            return true;
+        };
+        let Some((value, _)) = options.timestamps else {
+            return false;
+        };
+        // After 24 days, TS.Recent says nothing any more (5.5).
+        if value.wrapping_sub(self.stamps.recent) < 2147483648
+            || now.saturating_sub(self.stamps.recent_at) > 2_073_600_000_000
+        {
+            return true;
+        }
+        if self.timer.may_challenge(now) {
+            self.timer.ack_now(now);
+        }
+        false
+    }
+
+    /// TS.Recent, by RFC 7323, 4.3: from a segment that spans Last.ACK.sent. This may be the last segment again, since
+    /// our ACK for it was lost. If its timestamp weren't echoed, the peer would measure a far too long round trip.
+    #[inline(always)]
+    fn remember(&mut self, now: u64, header: &Header, out: &Outcome) {
+        if header.rst || matches!(out.reply, Reply::Challenge) {
+            return;
+        }
+        if let Some(options) = &header.options
+            && let Some((value, _)) = options.timestamps
+        {
+            self.stamps.recent = value;
+            self.stamps.recent_at = now;
+        }
+    }
+
+    /// After a segment in SYN-SENT, which may have been the peer's SYN.
+    fn opens(&mut self, config: &Config, now: u64, header: &Header) {
+        if matches!(self.connection.state, State::SynSent | State::Closed) {
+            return;
+        }
+        let expected = self.connection.expected;
+        self.receive = Receive::new(expected);
+        self.edge = expected.wrapping_add(min(self.connection.receive_window, 65535));
+        self.stamps.acked = expected;
+        self.stamps = learned(self.stamps, now, &self.connection.terms, header);
+        self.congestion = Congestion::new(config.is_congestion_on, longest(config, &self.connection.terms));
+        if self.timer.syn_resent {
+            self.congestion.syn_resent();
+        }
+    }
+
+    /// Stores the text. Returns how many more bytes can be read.
+    #[inline(always)]
+    fn take(&mut self, incoming: &mut [u8], sequence: u32, text: &[u8], out: &Outcome) -> u32 {
+        if out.peer_closed {
+            // Nothing comes after the FIN, whatever came before it.
+            self.receive.forget();
+        }
+        let more = self.receive.store(incoming, sequence, text);
+        let taken = if out.part.at == 0 { out.part.keep } else { 0 };
+        if more != taken {
+            self.connection.filled(more - taken);
+        }
+        more
+    }
+
+    /// `count` sequence numbers are newly acknowledged, which cover `acked` bytes of text.
+    #[inline(always)]
+    fn progress(
+        &mut self, config: &Config, now: u64, outgoing: usize, header: &Header, count: u32, acked: u32, was_opening: bool,
+    ) {
+        self.send.free(outgoing, acked);
+        let echoed = if self.timer.is_timing || !self.stamps.is_on { None } else { self.echoed(now, header) };
+        self.timer.acknowledged(now, &config.timers, header.acknowledgment, echoed);
+        if !was_opening {
+            self.resend = self.congestion.acknowledged(count, self.flight());
+        }
+    }
+
+    /// How long ago we sent the timestamp that the peer echoes.
+    fn echoed(&self, now: u64, header: &Header) -> Option<u64> {
+        let Some(options) = &header.options else {
+            return None;
+        };
+        let (_, echo) = options.timestamps?;
+        let took = ticks(now).wrapping_add(self.stamps.base).wrapping_sub(echo);
+        if took < 2147483648 { Some(took as u64 * 1024) } else { None }
+    }
+
+    /// Maybe a duplicate ACK by RFC 5681, 2. Its text and its window are checked already.
+    fn repeated(&mut self, header: &Header, out: &Outcome) {
+        if header.ack
+            && header.acknowledgment == self.connection.unacked
+            && !(header.syn || header.fin || header.rst)
+            && matches!(out.reply, Reply::NoReply)
+            && self.connection.syn_acked
+            && self.congestion.duplicate(self.flight())
+        {
+            self.resend = true;
+        }
+    }
+
+    /// Sees to the reply, and to what the timers have to know.
+    #[inline(always)]
+    fn answers(&mut self, config: &Config, now: u64, out: &Outcome, readable: u32) {
+        self.timer.heard(now, &config.timers);
+        match out.reply {
+            Reply::NoReply => {}
+            Reply::Later => {
+                self.timer.received(now, &config.timers, readable, config.mss as u32);
+                // RFC 5681, 4.2: at once if it fills a gap, or part of one.
+                if self.receive.has_runs || readable != out.part.keep {
+                    self.timer.ack_now(now);
+                }
+            }
+            Reply::Ack => self.timer.ack_now(now),
+            Reply::Challenge => {
+                if self.timer.may_challenge(now) {
+                    self.timer.ack_now(now);
+                }
+            }
+            Reply::Syn | Reply::SynAck => self.answer = Answer::Syn,
+            Reply::Reset(_) | Reply::ResetAck(_) => self.answer = Answer::Refusal(out.reply),
+        }
+        if out.time_wait {
+            self.timer.start(now, &config.timers, Wait::Linger);
+        }
+    }
+
+    // ---- What goes out
+
+    /// The next segment to send, which the caller has to send now. Call this until it gives `None`.
+    /// `incoming` is the size of the ring for what is received.
+    #[inline(always)]
+    pub fn next(&mut self, config: &Config, now: u64, incoming: usize) -> Option<Segment> {
+        if self.is_usual(now) {
+            if let Some((offset, count, fin)) = self.fresh(config, now) {
+                let sequence = self.connection.unacked.wrapping_add(offset);
+                return Some(self.segment(config, now, incoming, sequence, offset, count, fin));
+            }
+        } else if let Some(segment) = self.unusual(config, now, incoming) {
+            return Some(segment);
+        }
+        if matches!(self.connection.state, State::Closed | State::SynSent) {
+            return None;
+        }
+        self.settle(config, now);
+        if self.timer.ack_at <= now || self.has_news(config, incoming) {
+            return Some(self.segment(config, now, incoming, self.connection.next, 0, 0, false));
+        }
+        None
+    }
+
+    /// Whether there can only be new text, a FIN or an ACK to send.
+    #[inline(always)]
+    fn is_usual(&self, now: u64) -> bool {
+        matches!(self.answer, Answer::Nothing)
+            && self.connection.syn_acked
+            && !self.resend
+            && now < self.timer.at
+            && now < self.timer.give_up_at
+            && !matches!(self.congestion.phase, Phase::Loss)
+            && !self.is_closed()
+    }
+
+    fn unusual(&mut self, config: &Config, now: u64, incoming: usize) -> Option<Segment> {
+        if let Answer::Refusal(reply) = self.answer {
+            self.answer = Answer::Nothing;
+            return refusal(reply);
+        }
+        if self.is_closed() {
+            return None;
+        }
+        self.settle(config, now);
+        match self.timer.due(now) {
+            Due::NotYet | Due::SendAck => {}
+            Due::GiveUp => return refusal(self.connection.abort()),
+            Due::Close => {
+                self.connection.time_wait_over();
+                return None;
+            }
+            Due::KeepAlive => {
+                self.timer.kept_alive(now, &config.timers);
+                let sequence = self.connection.unacked.wrapping_sub(1);
+                return Some(self.segment(config, now, incoming, sequence, 0, 0, false));
+            }
+            Due::Probe => {
+                self.timer.probed(now, &config.timers);
+                let (count, fin) = self.probe();
+                return Some(self.segment(config, now, incoming, self.connection.unacked, 0, count, fin));
+            }
+            Due::Resend => self.timed_out(config, now),
+        }
+        if !self.connection.syn_acked {
+            return self.syn(config, now);
+        }
+        self.answer = Answer::Nothing;
+        let (offset, count, fin) = self.lost(config, now)?;
+        let sequence = self.connection.unacked.wrapping_add(offset);
+        Some(self.segment(config, now, incoming, sequence, offset, count, fin))
+    }
+
+    fn timed_out(&mut self, config: &Config, now: u64) {
+        let is_syn = !self.connection.syn_acked;
+        if is_syn {
+            self.congestion.syn_resent();
+            self.answer = Answer::Syn;
+        } else {
+            self.congestion.timed_out(self.flight());
+            self.resend = false;
+        }
+        self.timer.resent(now, &config.timers, is_syn);
+    }
+
+    /// The SYN or the SYN-ACK, if it has to go out now.
+    fn syn(&mut self, config: &Config, now: u64) -> Option<Segment> {
+        if !matches!(self.answer, Answer::Syn) {
+            return None;
+        }
+        self.answer = Answer::Nothing;
+        let terms = self.connection.terms;
+        let is_first = matches!(self.connection.state, State::SynSent);
+        // The peer scales its windows if we have this option, so a SYN-ACK has it only if the SYN did.
+        let scales = is_first || terms.send_scale != 0 || terms.receive_scale != 0;
+        let control = self.connection.control(if is_first { Reply::Syn } else { Reply::SynAck });
+        if !is_first {
+            self.timer.ack_sent();
+        }
+        if !self.timer.syn_resent {
+            self.timer.sent(now, self.connection.next);
+        }
+        Some(Segment {
+            control,
+            fin: false,
+            window: self.connection.window(true),
+            mss: Some(config.mss),
+            window_scale: if scales { Some(terms.receive_scale) } else { None },
+            timestamps: if terms.timestamps { Some(self.stamp(now)) } else { None },
+            offset: 0,
+            count: 0,
+        })
+    }
+
+    #[inline(always)]
+    fn stamp(&self, now: u64) -> (u32, u32) {
+        (ticks(now).wrapping_add(self.stamps.base), self.stamps.recent)
+    }
+
+    /// A zero-window probe is the first byte that isn't acknowledged, or the FIN if there is none.
+    fn probe(&mut self) -> (u32, bool) {
+        if self.send.sent != 0 {
+            return (1, false);
+        }
+        if self.connection.fin_sent {
+            return (0, true);
+        }
+        if self.send.len != 0 {
+            self.connection.sent(1, false);
+            self.send.advance(1);
+            return (1, false);
+        }
+        let fin = self.has_closed();
+        if fin {
+            self.connection.sent(0, true);
+        }
+        (0, fin)
+    }
+
+    /// What to send again now, or new text once that is done.
+    fn lost(&mut self, config: &Config, now: u64) -> Option<(u32, u32, bool)> {
+        let flight = self.flight();
+        let window = self.connection.send_window;
+        let mss = self.congestion.mss;
+        if self.resend {
+            self.resend = false;
+            if flight != 0 && window != 0 {
+                self.timer.resent_early();
+                let count = min(min(self.send.sent, window), mss);
+                let fin = self.connection.fin_sent && count == self.send.sent && count < window;
+                return Some((0, count, fin));
+            }
+        }
+        let place = self.congestion.place(flight);
+        if place == flight {
+            return self.fresh(config, now);
+        }
+        let room = self.congestion.room(flight, window);
+        let left = self.send.sent - place;
+        let count = min(min(left, room), mss);
+        let fin = self.connection.fin_sent && count == left && count < room;
+        // A short segment only if it is the first or the last.
+        if count == 0 && !fin || count < mss && count < left && place != 0 {
+            return None;
+        }
+        self.congestion.resent(count + fin as u32);
+        Some((place, count, fin))
+    }
+
+    /// New text or the FIN, if it is time for either: where it starts, how many bytes, and whether the FIN is behind it.
+    #[inline(always)]
+    fn fresh(&mut self, config: &Config, now: u64) -> Option<(u32, u32, bool)> {
+        let available = self.send.len - self.send.sent;
+        let fin_waits = self.has_closed() && !self.connection.fin_sent;
+        if available == 0 && !fin_waits {
+            return None;
+        }
+        let flight = self.flight();
+        if flight == 0 && self.congestion.is_on && self.timer.is_stale(now) {
+            self.congestion.restart();
+        }
+        let room = self.congestion.room(flight, self.connection.send_window);
+        let mss = self.congestion.mss;
+        let count = min(min(available, room), mss);
+        let fin = fin_waits && count == available && count < room;
+        // RFC 9293, 3.8.6.2.1, and Nagle's algorithm.
+        let is_worth_it = fin
+            || count == mss
+            || count != 0
+                && (flight == 0 || !config.nagle && count == available || count >= self.connection.max_send_window / 2);
+        if !is_worth_it {
+            return None;
+        }
+        self.connection.sent(count, fin);
+        self.send.advance(count);
+        self.timer.sent(now, self.connection.next);
+        Some((flight, count, fin))
+    }
+
+    /// A segment with the current ACK and window.
+    #[inline(always)]
+    fn segment(
+        &mut self, config: &Config, now: u64, incoming: usize, sequence: u32, offset: u32, count: u32, fin: bool,
+    ) -> Segment {
+        let expected = self.connection.expected;
+        let window = self.offer(config, incoming);
+        self.timer.ack_sent();
+        self.stamps.acked = expected;
+        Segment {
+            control: Control { sequence, acknowledgment: expected, syn: false, ack: true, rst: false },
+            fin,
+            window,
+            mss: None,
+            window_scale: None,
+            timestamps: if self.stamps.is_on { Some(self.stamp(now)) } else { None },
+            offset,
+            count,
+        }
+    }
+
+    /// How much of the free room was offered already.
+    #[inline(always)]
+    fn promised(&self) -> u32 {
+        let ahead = self.edge.wrapping_sub(self.connection.expected);
+        // More text than offered may have come.
+        if ahead < 2147483648 { min(ahead, self.connection.receive_window) } else { 0 }
+    }
+
+    /// The window for the next header, which is offered with that.
+    #[inline(always)]
+    fn offer(&mut self, config: &Config, incoming: usize) -> u16 {
+        let promised = self.promised();
+        let step = min((incoming / 2) as u32, config.mss as u32);
+        let scale = self.connection.terms.receive_scale as u32 % 16;
+        let window = window(self.connection.receive_window, promised, step, scale);
+        let offered = (window as u32) << scale;
+        if offered > promised {
+            self.edge = self.connection.expected.wrapping_add(offered);
+        }
+        window
+    }
+
+    /// Whether to tell the peer of new room: it has little left, and much more is free.
+    #[inline(always)]
+    fn has_news(&self, config: &Config, incoming: usize) -> bool {
+        let promised = self.promised();
+        let half = (incoming / 2) as u32;
+        promised <= half
+            && self.connection.receive_window - promised >= min(half, config.mss as u32)
+            && matches!(self.connection.state, State::Established | State::FinWait1 | State::FinWait2)
+    }
+
+    /// Sets the timers for what is in flight or waits now.
+    #[inline(always)]
+    fn settle(&mut self, config: &Config, now: u64) {
+        let is_waiting = self.send.len != self.send.sent || self.has_closed() && !self.connection.fin_sent;
+        let is_shut = self.connection.syn_acked && self.connection.send_window == 0;
+        let is_lingering = matches!(self.connection.state, State::TimeWait);
+        self.timer.wait_for(now, &config.timers, needed(is_lingering, self.flight() != 0, is_waiting, is_shut));
+    }
+}
+
+/// The timestamps after the peer's SYN.
+fn learned(stamps: Stamps, now: u64, terms: &Terms, header: &Header) -> Stamps {
+    let mut stamps = stamps;
+    if terms.timestamps
+        && let Some(options) = &header.options
+        && let Some((value, _)) = options.timestamps
+    {
+        stamps.is_on = true;
+        stamps.recent = value;
+        stamps.recent_at = now;
+    }
+    stamps
+}

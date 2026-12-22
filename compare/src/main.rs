@@ -6,6 +6,7 @@
 //! take the packets of its fuzzer's corpus.
 
 mod buffers;
+mod endpoint;
 mod smoltcp_checksum;
 mod state;
 mod tcp;
@@ -276,6 +277,7 @@ fn main() {
         transport::test();
         tcp::test();
         buffers::test();
+        endpoint::test();
         state::test();
         timer::test();
     }
