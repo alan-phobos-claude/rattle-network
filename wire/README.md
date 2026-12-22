@@ -6,14 +6,24 @@ Packet formats: the internet checksum (RFC 1071) and the IPv4 header (RFC 791) s
 |---|---|---|
 | `specs/` | What a checksum and a header are, from the RFCs. Review these. | AnTT |
 | `lemmas/` | The mathematics that the proofs rest on, and published test vectors | AnTT |
-| `src/` | The code and its contracts | Rattle type-checks and compiles it. Its proofs are still open. |
-| `proofs/` | Loop invariants and the default tactic | Not yet |
+| `src/` | The code and its contracts | Rattle |
+| `proofs/` | Loop invariants, and the goals that the default tactic doesn't prove | Rattle |
 
-`tools/check-specs.sh` checks the first two with AnTT alone, in seconds and with no Rattle compiler.
+`bazel build //wire` proves all of it, with no axioms or unproved parts. `tools/check-specs.sh` checks the first two with AnTT alone, in seconds and with no Rattle compiler.
 
-## Proved so far
+## What is proved
 
-These are about the specs. That `src/` meets its contracts is still open.
+About the code, for every input that meets its `requires`:
+
+- `sum`, `plain_sum` and `checksum` give RFC 1071's result, up to 2^32 bytes.
+- `ipv4::parse` gives what `specs/Ipv4.antt` decodes, and refuses exactly the packets that it refuses.
+- `ipv4::emit` writes the header that the spec encodes, with its checksum.
+- None of them panics, overflows or reads out of bounds.
+
+This is as good as the specs are right, and rests on Rattle's [trusted base](https://github.com/roflcopterpanda/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
+`compare/` isn't proved: it uses `-O3` over the whole program, which no theorem covers.
+
+About the specs:
 
 - `ones_sum-norm`: adding plain numbers and reducing once at the end gives RFC 1071's sum, which folds in each carry.
 - `ones_sum-swapped`: so does adding little-endian words and swapping the result's two bytes.
