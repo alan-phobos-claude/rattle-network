@@ -160,5 +160,8 @@ scenarios (§5.7) before the next starts.
 **Decided by the wire layer already.** Malformed options reach the state machine as `options: None`, and it resets
 the connection (MUST-7). It ignores MSS, window scale and SACK-permitted without SYN, and caps a window scale at 14.
 
-**Open.** Whether to carry data on a SYN, how many gaps `receive` keeps (smoltcp keeps four), and whether URG is given
-to the application or, as in smoltcp, ignored.
+**Also decided.** We send no data on a SYN, and neither keep nor acknowledge what a peer sends on one, so it sends
+that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary data, and the urgent pointer is ignored.
+
+**The goal** is smoltcp's bandwidth, round-trip time and packet rate in `compare/stack`, or better. So the data path
+copies a byte at most twice from application to application on each side, and allocates nothing.
