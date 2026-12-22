@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: MIT
+
+//! The internet checksum of RFC 1071.
+
+ghost {
+    use Rattle.wire.specs.Checksum as spec;
+    from Prim.Native.Nat use ◌^◌;
+};
+
+/// The ones' complement sum of the bytes as big-endian 16-bit words.
+///
+/// It adds 32-bit words to a 64-bit total, whose top bits collect the carries, and folds them in at the end.
+/// The bound keeps the total from overflowing. No packet comes near it.
+pub fn sum(bytes: &[u8]) -> u16
+    requires { length bytes.now ≤ 2 ^ 32 }
+    ensures { result ≡ spec.ones_sum bytes.now }
+{
+    let mut total: u64 = 0;
+    let mut rest = bytes;
+    'wide: while let Some((chunk, after)) = rest.split_first_chunk::<8>() {
+        let &[a, b, c, d, e, f, g, h] = chunk;
+        total += u32::from_be_bytes([a, b, c, d]) as u64;
+        total += u32::from_be_bytes([e, f, g, h]) as u64;
+        rest = after;
+    }
+    'narrow: while let Some((chunk, after)) = rest.split_first_chunk::<2>() {
+        let &[high, low] = chunk;
+        total += high as u64 * 256 + low as u64;
+        rest = after;
+    }
+    if let &[last] = rest {
+        total += last as u64 * 256;
+    }
+    if total == 0 { 0 } else { ((total - 1) % 65535 + 1) as u16 }
+}
+
+/// What goes into a checksum field whose own two bytes are zero in `bytes`.
+pub fn checksum(bytes: &[u8]) -> u16
+    requires { length bytes.now ≤ 2 ^ 32 }
+    ensures { result ≡ spec.checksum bytes.now }
+{
+    65535 - sum(bytes)
+}

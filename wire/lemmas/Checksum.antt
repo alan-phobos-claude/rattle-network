@@ -1,0 +1,182 @@
+-- SPDX-License-Identifier: MIT
+
+-- Why a checksum may be computed in wide words, in pieces and with the carries added late.
+--
+-- `ones_sum` folds each carry in at once. An implementation adds plain numbers and folds at the end.
+-- The two meet in `norm`, the value that a plain sum folds to.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wire.specs.Checksum use checksum, ones_add, ones_sum
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Every element is a byte.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = Unit {0}
+Bytes (byte ∷ rest) = (byte < 256) × Bytes rest
+
+-- The plain sum of the big-endian 16-bit words, with no carry folded in.
+abbrev pub word_sum : List ℕ → ℕ
+word_sum [] = 0
+word_sum (high ∷ []) = high * 256
+word_sum (high ∷ low ∷ rest) = high * 256 + low + word_sum rest
+
+-- The number from 1 to 65535 that is congruent to a positive `n` modulo 65535. Only 0 gives 0.
+abbrev pub norm : ℕ → ℕ
+norm zero = 0
+norm (suc n) = suc (n % 65535)
+
+pub norm-bound : (n : ℕ) → norm n ≤ 65535
+norm-bound zero = omega
+norm-bound (suc n) = omega
+
+pub norm-small : (n : ℕ) → n ≤ 65535 → norm n ≡ n
+norm-small zero _ = refl
+norm-small (suc n) h = omega
+
+-- Whole multiples of 65535 don't matter, except to 0.
+pub norm-multiple : (n k : ℕ) → 0 < n → norm (n + 65535 * k) ≡ norm n
+norm-multiple zero k h = absurd omega
+norm-multiple (suc n) k _ = ap norm (let e : suc n + 65535 * k ≡ suc (n + 65535 * k) = omega in e) ∙ omega
+
+-- One fold of the carries keeps the norm.
+pub norm-fold : (n : ℕ) → norm (n % 65536 + n / 65536) ≡ norm n
+norm-fold zero = refl
+norm-fold (suc n) =
+    let q : ℕ = suc n / 65536 in
+    let low : ℕ = suc n % 65536 in
+    let whole : suc n ≡ low + q + 65535 * q = omega in
+    let positive : 0 < low + q = omega in
+    sym (ap norm whole ∙ norm-multiple (low + q) q positive)
+
+-- A part of a sum may be folded early.
+pub norm-add : (a b : ℕ) → norm (a + norm b) ≡ norm (a + b)
+norm-add a zero = refl
+norm-add a (suc b) =
+    let whole : a + suc b ≡ a + suc (b % 65535) + 65535 * (b / 65535) = omega in
+    sym (ap norm whole ∙ norm-multiple (a + suc (b % 65535)) (b / 65535) omega)
+
+pub ones_add-norm : (a b : ℕ) → a ≤ 65535 → ones_add a (norm b) ≡ norm (a + b)
+ones_add-norm a b h =
+    let bound = norm-bound b in
+    let small : ones_add a (norm b) ≤ 65535 = omega in
+    sym (norm-small _ small) ∙ norm-fold (a + norm b) ∙ norm-add a b
+
+-- The definition's sum is the norm of the plain one.
+pub ones_sum-norm : (bytes : List ℕ) → Bytes bytes → ones_sum bytes ≡ norm (word_sum bytes)
+ones_sum-norm [] _ = refl
+ones_sum-norm (high ∷ []) h = sym (norm-small (high * 256) (omega h.0))
+ones_sum-norm (high ∷ low ∷ rest) h =
+    ap (ones_add (high * 256 + low)) (ones_sum-norm rest h.1.1)
+    ∙ ones_add-norm (high * 256 + low) (word_sum rest) (omega (h.0, h.1.0))
+
+pub ones_sum-bound : (bytes : List ℕ) → Bytes bytes → ones_sum bytes ≤ 65535
+ones_sum-bound bytes h = rw (ones_sum-norm bytes h) (norm-bound (word_sum bytes))
+
+-- Numbers that differ by a multiple of 65535 have the same norm, unless just one is 0.
+pub norm-same : (n k : ℕ) → (n ≡ 0 → k ≡ 0) → norm (n + 65535 * k) ≡ norm n
+norm-same zero k h = ap norm (let e : zero + 65535 * k ≡ zero = omega (h refl) in e)
+norm-same (suc n) k _ = norm-multiple (suc n) k omega
+
+-- The step of a loop that takes eight bytes at once, as two big-endian 32-bit numbers.
+pub wide-step : (a b c d e f g h sum rest : ℕ)
+    → norm (sum + (a * 16777216 + b * 65536 + c * 256 + d) + (e * 16777216 + f * 65536 + g * 256 + h) + rest)
+      ≡ norm (sum + word_sum (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) + rest)
+wide-step a b c d e f g h sum rest =
+    let k : ℕ = a * 256 + b + e * 256 + f in
+    let narrow : ℕ = sum + word_sum (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) + rest in
+    let whole : sum + (a * 16777216 + b * 65536 + c * 256 + d) + (e * 16777216 + f * 65536 + g * 256 + h) + rest
+        ≡ narrow + 65535 * k = omega in
+    ap norm whole ∙ norm-same narrow k (λ none. omega none)
+
+-- ---- Sums in pieces
+
+-- A sum may be split anywhere but inside a word.
+pub word_sum-append : (front back : List ℕ) → length front % 2 ≡ 0
+    → word_sum (front ++ back) ≡ word_sum front + word_sum back
+word_sum-append [] back _ = omega
+word_sum-append (_ ∷ []) back h = absurd (omega h)
+word_sum-append (high ∷ low ∷ front) back h = omega (word_sum-append front back (omega h))
+
+pub Bytes-append : (front back : List ℕ) → Bytes front → Bytes back → Bytes (front ++ back)
+Bytes-append [] back _ h = h
+Bytes-append (x ∷ front) back h k = (h.0, Bytes-append front back h.1 k)
+
+pub Bytes-front : (front back : List ℕ) → Bytes (front ++ back) → Bytes front
+Bytes-front [] back _ = tt
+Bytes-front (x ∷ front) back h = (h.0, Bytes-front front back h.1)
+
+pub Bytes-back : (front back : List ℕ) → Bytes (front ++ back) → Bytes back
+Bytes-back [] back h = h
+Bytes-back (x ∷ front) back h = Bytes-back front back h.1
+
+-- ---- Filling in a checksum
+
+-- A receiver's test, that the sum is all ones, passes once the field holds the checksum of the rest.
+pub filled-verifies : (front back : List ℕ) → length front % 2 ≡ 0 → Bytes front → Bytes back
+    → let c = checksum (front ++ 0 ∷ 0 ∷ back) in ones_sum (front ++ c / 256 ∷ c % 256 ∷ back) ≡ 65535
+filled-verifies front back even f b =
+    let c : ℕ = checksum (front ++ 0 ∷ 0 ∷ back) in
+    let n : ℕ = word_sum front + word_sum back in
+    let sum0 : word_sum (front ++ 0 ∷ 0 ∷ back) ≡ n = omega (word_sum-append front (0 ∷ 0 ∷ back) even) in
+    let is_c : c ≡ 65535 - norm n =
+        ap (λ s. 65535 - s) (ones_sum-norm _ (Bytes-append front _ f (omega, (omega, b))) ∙ ap norm sum0) in
+    let bytes : Bytes (front ++ c / 256 ∷ c % 256 ∷ back) =
+        Bytes-append front _ f (omega is_c, (omega, b)) in
+    let sum : word_sum (front ++ c / 256 ∷ c % 256 ∷ back) ≡ c + n =
+        omega (word_sum-append front (c / 256 ∷ c % 256 ∷ back) even) in
+    ones_sum-norm _ bytes ∙ ap norm (sum ∙ ap (λ x. x + n) is_c) ∙ full n
+  where
+    full : (n : ℕ) → norm (65535 - norm n + n) ≡ 65535
+    full n = sym (norm-add _ _) ∙ ap norm (let e : 65535 - norm n + norm n ≡ 65535 = omega (norm-bound n) in e)
+
+-- ---- Byte order
+
+-- RFC 1071, 2(B): adding the words little-endian gives the same sum with its two bytes swapped. So a loop on
+-- x86 can add words as they are loaded, and swap once at the end.
+
+-- The plain sum of the little-endian 16-bit words.
+abbrev pub little_sum : List ℕ → ℕ
+little_sum [] = 0
+little_sum (low ∷ []) = low
+little_sum (low ∷ high ∷ rest) = low + high * 256 + little_sum rest
+
+-- The sum of the bytes at odd places.
+odd_bytes : List ℕ → ℕ
+odd_bytes [] = 0
+odd_bytes (_ ∷ []) = 0
+odd_bytes (_ ∷ odd ∷ rest) = odd + odd_bytes rest
+
+little-big : (bytes : List ℕ) → 256 * little_sum bytes ≡ word_sum bytes + 65535 * odd_bytes bytes
+unfolding odd_bytes
+little-big [] = refl
+little-big (_ ∷ []) = omega
+little-big (_ ∷ _ ∷ rest) = omega (little-big rest)
+
+none_odd : (bytes : List ℕ) → word_sum bytes ≡ 0 → odd_bytes bytes ≡ 0
+unfolding odd_bytes
+none_odd [] _ = refl
+none_odd (_ ∷ []) _ = refl
+none_odd (_ ∷ _ ∷ rest) h = omega (none_odd rest (omega h), h)
+
+abbrev pub swap : ℕ → ℕ
+swap n = n % 256 * 256 + n / 256
+
+norm-swap : (n : ℕ) → n ≤ 65535 → swap n ≡ norm (256 * n)
+norm-swap n h =
+    let whole : 256 * n ≡ swap n + 65535 * (n / 256) = omega in
+    sym (norm-small (swap n) (omega h)) ∙ sym (ap norm whole ∙ norm-same (swap n) (n / 256) (λ none. omega none))
+
+norm-times : (n : ℕ) → norm (256 * norm n) ≡ norm (256 * n)
+norm-times zero = refl
+norm-times (suc n) =
+    let whole : 256 * suc n ≡ 256 * suc (n % 65535) + 65535 * (256 * (n / 65535)) = omega in
+    sym (ap norm whole ∙ norm-same _ (256 * (n / 65535)) (λ none. absurd (omega none)))
+
+pub ones_sum-swapped : (bytes : List ℕ) → Bytes bytes → ones_sum bytes ≡ swap (norm (little_sum bytes))
+ones_sum-swapped bytes h =
+    ones_sum-norm bytes h
+    ∙ sym (ap norm (little-big bytes) ∙ norm-same (word_sum bytes) (odd_bytes bytes) (none_odd bytes))
+    ∙ sym (norm-times (little_sum bytes))
+    ∙ sym (norm-swap (norm (little_sum bytes)) (norm-bound (little_sum bytes)))

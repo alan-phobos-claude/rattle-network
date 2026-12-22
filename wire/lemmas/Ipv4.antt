@@ -1,0 +1,93 @@
+-- SPDX-License-Identifier: MIT
+
+-- A header that is written and read back is the same header.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wire.specs.Checksum use ones_sum
+from Rattle.wire.specs.Ipv4 use
+    Encodes, after_checksum, before_checksum, decode, encode, fields, flags, is_valid
+from Rattle.wire.specs.Lemmas.Checksum use filled-verifies
+from Rattle.wire.types use Header
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, ◌++◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The ranges of the fields' types, which the compiler knows of every `Header`.
+pub record InRange (h : Header) : Type 0 where
+  pub traffic_class : h.traffic_class < 256
+  pub total_len : h.total_len < 65536
+  pub identification : h.identification < 65536
+  pub ttl : h.ttl < 256
+  pub protocol : h.protocol < 256
+  pub source : h.source < 4294967296
+  pub destination : h.destination < 4294967296
+
+pub flags-bound : (h : Header) → h.fragment_offset < 8192 → flags h < 32768
+flags-bound h fits = bound h.dont_fragment h.more_fragments h.fragment_offset fits
+  where
+    bound : (d m : Bool) (o : ℕ) → o < 8192 → cond d 16384 0 + cond m 8192 0 + o < 32768
+    bound true true o f = omega
+    bound true false o f = omega
+    bound false true o f = omega
+    bound false false o f = omega
+
+-- Each flag and the offset can be read back from the word's two bytes.
+pub flags-read : (d m : Bool) (o : ℕ) → o < 8192
+    → let w = cond d 16384 0 + cond m 8192 0 + o in
+      (eqb (w / 256 / 64 % 2) 1 ≡ d) × (eqb (w / 256 / 32 % 2) 1 ≡ m) × ((w / 256 * 256 + w % 256) % 8192 ≡ o)
+flags-read true true o f = (grind, grind, omega)
+flags-read true false o f = (grind, grind, omega)
+flags-read false true o f = (grind, grind, omega)
+flags-read false false o f = (grind, grind, omega)
+
+pub encode-verifies : (h : Header) → Encodes h → InRange h → ones_sum (encode h) ≡ 65535
+encode-verifies h e r =
+    filled-verifies (before_checksum h) (after_checksum h) refl
+      (omega, (omega r.traffic_class, (omega r.total_len, (omega, (omega r.identification, (omega,
+        (omega (flags-bound h e.offset_fits), (omega, (omega r.ttl, (omega r.protocol, tt))))))))))
+      (omega r.source, (omega, (omega, (omega, (omega r.destination, (omega, (omega, (omega, tt))))))))
+
+joined : (n : ℕ) → n / 256 * 256 + n % 256 ≡ n
+joined n = omega
+
+joined_wide : (n : ℕ) → (n / 16777216 * 256 + n / 65536 % 256) * 65536 + (n / 256 % 256 * 256 + n % 256) ≡ n
+joined_wide n = omega
+
+same_fields : (h : Header) (payload : List ℕ) → Encodes h → fields (encode h ++ payload) ≡ h
+same_fields h payload e =
+    let f = flags-read h.dont_fragment h.more_fragments h.fragment_offset e.offset_fits in
+    λ i. record {
+      header_len = sym e.no_options i;
+      traffic_class = h.traffic_class;
+      total_len = joined h.total_len i;
+      identification = joined h.identification i;
+      dont_fragment = f.0 i;
+      more_fragments = f.1 i;
+      fragment_offset = f.2 i;
+      ttl = h.ttl;
+      protocol = h.protocol;
+      source = joined_wide h.source i;
+      destination = joined_wide h.destination i;
+    }
+
+all_true : {a b c d e f : Bool} → a ≡ true → b ≡ true → c ≡ true → d ≡ true → e ≡ true → f ≡ true
+    → (a && b && c && d && e && f) ≡ true
+all_true a b c d e f = rw (a, b, c, d, e, f) refl
+
+pub encode-valid : (h : Header) (payload : List ℕ) → Encodes h → InRange h → h.total_len ≤ 20 + length payload
+    → is_valid (encode h ++ payload) ≡ true
+encode-valid h payload e r fits =
+    all_true grind refl refl
+      (let it : leb 20 (h.total_len / 256 * 256 + h.total_len % 256) ≡ true = grind (e.holds_header, joined h.total_len) in it)
+      (let it : leb (h.total_len / 256 * 256 + h.total_len % 256) (length (encode h ++ payload)) ≡ true =
+          grind (fits, joined h.total_len) in it)
+      (ap (λ s. eqb s 65535) (encode-verifies h e r))
+
+pub decode-encode : (h : Header) (payload : List ℕ) → Encodes h → InRange h → h.total_len ≤ 20 + length payload
+    → decode (encode h ++ payload) ≡ some h
+decode-encode h payload e r fits =
+    ap (λ ok. cond ok (some (fields (encode h ++ payload))) none) (encode-valid h payload e r fits)
+    ∙ ap some (same_fields h payload e)

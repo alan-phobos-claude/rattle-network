@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+"""A verified IPv4 network stack in Rattle."""
+
+module(name = "rattle_network")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

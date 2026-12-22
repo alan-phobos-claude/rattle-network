@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT
+
+//! The IPv4 header of RFC 791.
+
+use crate::checksum::{checksum, sum};
+
+ghost { use Rattle.wire.specs.Ipv4 as spec };
+
+/// A header's fields. Keep `tools/types.antt` the same.
+#[derive(Clone, Copy)]
+pub struct Header {
+    /// In bytes, from 20 to 60.
+    pub header_len: u8,
+    /// DSCP in the high six bits, and ECN.
+    pub traffic_class: u8,
+    /// The header and the payload, in bytes.
+    pub total_len: u16,
+    pub identification: u16,
+    pub dont_fragment: bool,
+    pub more_fragments: bool,
+    /// In units of eight bytes.
+    pub fragment_offset: u16,
+    pub ttl: u8,
+    pub protocol: u8,
+    pub source: u32,
+    pub destination: u32,
+}
+
+/// Reads the header at the start of `packet`, which may have padding after its total length.
+///
+/// It gives `None` for exactly the packets that the spec refuses: a wrong version, length or checksum.
+pub fn parse(packet: &[u8]) -> Option<Header>
+    ensures { result ≡ spec.decode packet.now }
+{
+    let (fixed, _) = packet.split_first_chunk::<20>()?;
+    let header_len = fixed[0] % 16 * 4;
+    let total_len = u16::from_be_bytes([fixed[2], fixed[3]]);
+    if fixed[0] / 16 != 4
+        || header_len < 20
+        || total_len < header_len as u16
+        || packet.len() < total_len as usize
+    {
+        return None;
+    }
+    if sum(&packet[..header_len as usize]) != 65535 {
+        return None;
+    }
+    Some(Header {
+        header_len,
+        traffic_class: fixed[1],
+        total_len,
+        identification: u16::from_be_bytes([fixed[4], fixed[5]]),
+        dont_fragment: fixed[6] / 64 % 2 == 1,
+        more_fragments: fixed[6] / 32 % 2 == 1,
+        fragment_offset: u16::from_be_bytes([fixed[6], fixed[7]]) % 8192,
+        ttl: fixed[8],
+        protocol: fixed[9],
+        source: u32::from_be_bytes([fixed[12], fixed[13], fixed[14], fixed[15]]),
+        destination: u32::from_be_bytes([fixed[16], fixed[17], fixed[18], fixed[19]]),
+    })
+}
+
+/// Writes a header without options, and fills in its checksum.
+pub fn emit(header: &Header) -> [u8; 20]
+    requires { spec.Encodes header.now }
+    ensures { result ≡ spec.encode header.now }
+{
+    let mut flags = header.fragment_offset;
+    if header.dont_fragment {
+        flags += 16384;
+    }
+    if header.more_fragments {
+        flags += 8192;
+    }
+    let [len_high, len_low] = header.total_len.to_be_bytes();
+    let [id_high, id_low] = header.identification.to_be_bytes();
+    let [flags_high, flags_low] = flags.to_be_bytes();
+    let [s0, s1, s2, s3] = header.source.to_be_bytes();
+    let [d0, d1, d2, d3] = header.destination.to_be_bytes();
+    let mut bytes = [
+        69, header.traffic_class, len_high, len_low, id_high, id_low, flags_high, flags_low,
+        header.ttl, header.protocol, 0, 0, s0, s1, s2, s3, d0, d1, d2, d3,
+    ];
+    let [sum_high, sum_low] = checksum(&bytes).to_be_bytes();
+    bytes[10] = sum_high;
+    bytes[11] = sum_low;
+    bytes
+}

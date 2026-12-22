@@ -1,0 +1,27 @@
+-- SPDX-License-Identifier: MIT
+
+-- Not checked yet: the compiler generates the types of these records.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.wire.crate.given use checksum-sum-given
+from Rattle.wire.specs.Lemmas.Checksum use norm, word_sum
+from native.List use length
+from std.List use List
+from std.Path use ◌≡◌
+
+-- The total and what is left have the norm of the whole. Each byte so far added less than 2 ^ 30 to the total.
+abbrev pub SumSoFar : (bytes rest : List ℕ) (total : ℕ) → Type 0
+SumSoFar bytes rest total =
+    (norm (total + word_sum rest) ≡ norm (word_sum bytes))
+    × (total + length rest * 1073741824 ≤ length bytes * 1073741824)
+
+abbrev pub checksum-sum {𝓁} : checksum-sum-given {𝓁, _}
+checksum-sum = record {
+  wide = λ now. SumSoFar now.bytes.now now.rest.now now.total;
+  wide-measure = λ now. length now.rest;
+  narrow = λ now. SumSoFar now.bytes.now now.rest.now now.total × (length now.rest.now < 8);
+  narrow-measure = λ now. length now.rest;
+}

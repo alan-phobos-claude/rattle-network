@@ -1,0 +1,89 @@
+-- SPDX-License-Identifier: MIT
+
+-- The IPv4 header, as RFC 791 defines it in 3.1, and what a receiver refuses by RFC 1122, 3.2.1.
+--
+-- Options are covered by the length and the checksum, and are otherwise not looked at. The reserved flag is
+-- ignored on receipt and sent as zero. Whether to drop a fragment, a source or a TTL is for the caller to decide.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wire.specs.Checksum use checksum, ones_sum
+from Rattle.wire.types use Header
+from native.Bool use eqb, leb
+from native.List use get_or, length, take
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Big-endian fields at an offset.
+abbrev pub u8_at : List ℕ → ℕ → ℕ
+u8_at bytes i = get_or bytes i 0
+
+abbrev pub u16_at : List ℕ → ℕ → ℕ
+u16_at bytes i = u8_at bytes i * 256 + u8_at bytes (i + 1)
+
+abbrev pub u32_at : List ℕ → ℕ → ℕ
+u32_at bytes i = u16_at bytes i * 65536 + u16_at bytes (i + 2)
+
+-- IHL counts 32-bit words, and the header holds bytes.
+abbrev pub header_len : List ℕ → ℕ
+header_len packet = u8_at packet 0 % 16 * 4
+
+-- The packet may be longer than its total length, since Ethernet pads short frames.
+abbrev pub is_valid : List ℕ → Bool
+is_valid packet =
+    leb 20 (length packet)
+    && eqb (u8_at packet 0 / 16) 4
+    && leb 20 (header_len packet)
+    && leb (header_len packet) (u16_at packet 2)
+    && leb (u16_at packet 2) (length packet)
+    && eqb (ones_sum (take (header_len packet) packet)) 65535
+
+abbrev pub fields : List ℕ → Header
+fields packet = record {
+  header_len = header_len packet;
+  traffic_class = u8_at packet 1;
+  total_len = u16_at packet 2;
+  identification = u16_at packet 4;
+  dont_fragment = eqb (u8_at packet 6 / 64 % 2) 1;
+  more_fragments = eqb (u8_at packet 6 / 32 % 2) 1;
+  fragment_offset = u16_at packet 6 % 8192;
+  ttl = u8_at packet 8;
+  protocol = u8_at packet 9;
+  source = u32_at packet 12;
+  destination = u32_at packet 16;
+}
+
+abbrev pub decode : List ℕ → Option Header
+decode packet = cond (is_valid packet) (some (fields packet)) none
+
+-- ---- Writing a header without options
+
+-- The two bytes that have the flags and the fragment offset.
+abbrev pub flags : Header → ℕ
+flags h = cond h.dont_fragment 16384 0 + cond h.more_fragments 8192 0 + h.fragment_offset
+
+abbrev pub before_checksum : Header → List ℕ
+before_checksum h = [
+  69, h.traffic_class, h.total_len / 256, h.total_len % 256,
+  h.identification / 256, h.identification % 256, flags h / 256, flags h % 256,
+  h.ttl, h.protocol
+]
+
+abbrev pub after_checksum : Header → List ℕ
+after_checksum h = [
+  h.source / 16777216, h.source / 65536 % 256, h.source / 256 % 256, h.source % 256,
+  h.destination / 16777216, h.destination / 65536 % 256, h.destination / 256 % 256, h.destination % 256
+]
+
+abbrev pub header_checksum : Header → ℕ
+header_checksum h = checksum (before_checksum h ++ 0 ∷ 0 ∷ after_checksum h)
+
+abbrev pub encode : Header → List ℕ
+encode h = before_checksum h ++ header_checksum h / 256 ∷ header_checksum h % 256 ∷ after_checksum h
+
+-- What `encode` can write. The other fields fit their types.
+pub record Encodes (h : Header) : Type 0 where
+  pub no_options : h.header_len ≡ 20
+  pub holds_header : 20 ≤ h.total_len
+  pub offset_fits : h.fragment_offset < 8192

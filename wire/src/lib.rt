@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT
+
+//! Packet formats: reading and writing headers in place, with no allocation and no IO.
+
+#![total]
+#![targets("x86_64-linux")]
+
+pub mod checksum;
+pub mod ipv4;

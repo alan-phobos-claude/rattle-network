@@ -1,0 +1,20 @@
+-- SPDX-License-Identifier: MIT
+
+-- The internet checksum, as RFC 1071 defines it in section 1.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from std.List use List, [], ◌∷◌
+
+-- Ones' complement addition of 16-bit words: a carry out of the top comes back in at the bottom.
+abbrev pub ones_add : ℕ → ℕ → ℕ
+ones_add a b = (a + b) % 65536 + (a + b) / 65536
+
+-- The ones' complement sum of the bytes as big-endian 16-bit words. An odd last byte is padded with a zero.
+abbrev pub ones_sum : List ℕ → ℕ
+ones_sum [] = 0
+ones_sum (high ∷ []) = high * 256
+ones_sum (high ∷ low ∷ rest) = ones_add (high * 256 + low) (ones_sum rest)
+
+-- What goes into a checksum field, whose own bytes are zero in `bytes`.
+abbrev pub checksum : List ℕ → ℕ
+checksum bytes = 65535 - ones_sum bytes

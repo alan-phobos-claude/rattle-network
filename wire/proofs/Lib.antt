@@ -1,0 +1,11 @@
+-- SPDX-License-Identifier: MIT
+
+-- Not checked yet: the goals that this answers come from the compiler.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.wire.specs.Lemmas.Checksum use norm-bound, ones_sum-bound, ones_sum-norm, wide-step
+
+pub ruleset default_tactic = (auto, norm-bound, ones_sum-bound, ones_sum-norm, wide-step)
