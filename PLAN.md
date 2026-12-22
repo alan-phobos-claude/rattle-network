@@ -17,7 +17,7 @@ As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `tcp/`: sequence numbers, send buffer, receive buffer with reassembly | Proved, and tested against smoltcp 0.14.0 |
 | `tcp/`: connection states | In progress |
 | `tcp/`: timers and retransmission, congestion control, the step that joins it all | Not started |
-| UDP sockets, ARP, ICMP, neighbor discovery, Ethernet, the interface, drivers | Not started |
+| UDP sockets, IP fragments, ARP, ICMP, neighbor discovery, Ethernet, the interface, drivers | Not started |
 | The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Can't be measured before there is a whole stack. `compare/stack` has smoltcp's side |
 
 ## 1. What Rattle gives us, and what it doesn't
@@ -87,6 +87,7 @@ Each milestone ends with green proofs **and** green interop tests.
 | **M2** | `core/` with ARP and ICMP, neighbor discovery and ICMPv6, plus the TAP driver | `ping` from the Linux host to our stack succeeds over IPv4 and IPv6 |
 | **M3** | UDP and `api::UdpSocket` | A UDP echo server answers `nc -u`. P8 proved. |
 | **M4** (started, before M2 and M3) | TCP part 1: the RFC 9293 state machine, handshake, data transfer, FIN/RST, retransmission, RTO (RFC 6298) | `curl` gets a page from our HTTP demo. packetdrill basics pass. P4–P7 proved. |
+| **M4b** | IP fragments. IPv4: reassemble what arrives (RFC 791, 815) in a fixed number of buffers with a time limit, and split UDP datagrams that don't fit. IPv6: the same with its fragment header (RFC 8200), which smoltcp doesn't list. Overlapping fragments are dropped (RFC 5722, and the same for IPv4). TCP never needs to send any. Until then, the interface drops fragments | Proved: a datagram is delivered only if it is whole, and its bytes are the fragments' bytes at their offsets. A 4000-byte `ping` works at MTU 1500 |
 | **M5** | TCP part 2: window scaling, timestamps, SACK, NewReno (RFC 5681/6582), delayed ACK, Nagle, keepalive, TIME_WAIT | 30 s of `iperf3` with 1 % injected loss (`tc netem`) delivers correct data. P5 extended. |
 | **M6** | Performance: `recvmmsg`/`sendmmsg` batching, AF_XDP driver (needs `mmap`), CUBIC | Beats smoltcp on throughput, packets per second and p99 latency. Approaches the Linux kernel stack on one core. |
 | **M7** | `ffi/` C ABI and a Rust wrapper crate, API docs, threat model | An example C program and an example Rust program each embed the stack |
