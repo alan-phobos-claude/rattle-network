@@ -67,6 +67,7 @@ pub record IsCareful (nagle : Bool) (old new : Endpoint) (result : Option (ℕ �
     → (count ≡ old.congestion.mss) ⊎ (offset ≡ 0) ⊎ (old.connection.max_send_window / 2 ≤ count)
   pub idle : result ≡ none → new.send ≡ old.send
   pub sides : (new.stamps ≡ old.stamps) × (new.edge ≡ old.edge)
+  pub len : new.send.len ≡ old.send.len
 
 -- After a timeout, all that is in flight may be lost.
 pub record IsLost (e : Endpoint) : Type 0 where
@@ -751,6 +752,7 @@ pub record Moved (t : Tcb) (g : Arrival) (t' : Tcb) (out : Outcome) : Type 0 whe
   pub follows : is_following t'.state ≡ true → is_following t.state ≡ true
   pub ended : is_following t'.state ≡ true → one (has_ended t'.state) ≡ one (has_ended t.state) + one out.peer_closed
   pub stays : t'.state ≢ SynSent
+  pub over : t.state ≡ Closed → t'.state ≡ Closed
   pub kept : 0 < out.part.keep → Kept t g t' out
 
 pub moved : (t : Tcb) (g : Arrival) (t' : Tcb) (out : Outcome) → (Valid t × (t.state ≢ SynSent)) → Step t g t' out
@@ -801,6 +803,7 @@ pub record Ready (c : Config) (incoming : ℕ) (e x : Endpoint) (t u : Tcb) (out
   pub waiting : Within (room_for x.connection out.part) x.receive.runs
   pub alone : out.peer_closed ≡ true → x.receive.has_runs ≡ false
   pub len : t.state ≢ SynSent → x.receive.len ≡ e.receive.len
+  pub unheard : t.state ≡ SynSent → (u.state ≡ SynSent) ⊎ (u.state ≡ Closed) → x.receive.len ≡ 0
   pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (read : ℕ) (ring : List ℕ)
     → HoldsReceived stream read e.receive ring → HoldsReceived stream read x.receive ring
   pub begins : t.state ≡ SynSent → u.state ≢ SynSent → u.state ≢ Closed
@@ -838,6 +841,7 @@ ready c incoming outgoing e d r t u g out was old is step forgotten =
     waiting = waiting-of forgotten room;
     alone = grind only (forgotten);
     len = λ _. same.0;
+    unheard = λ new. absurd (old new);
     theirs = λ _. holds-of forgotten;
     begins = λ new. absurd (old new);
   }
@@ -906,6 +910,7 @@ ready-opening c incoming outgoing e x d t u g out was new is step (inl (same_x, 
     len = λ old. absurd (old new);
     theirs = λ old. absurd (old new);
     begins = grind only (state, is.state);
+    unheard = λ _ _. was.early new;
   })
 ready-opening c incoming outgoing e x d t u g out was new is step (inr (opened_, lives, anew)) =
   let valid = was.is.valid in
@@ -933,6 +938,7 @@ ready-opening c incoming outgoing e x d t u g out was new is step (inr (opened_,
     len = λ old. absurd (old new);
     theirs = λ old. absurd (old new);
     begins = λ _ _ _. rw is-x anew.receive;
+    unheard = λ _ _. empty;
   }
 
 -- Once the text is stored.
@@ -944,6 +950,9 @@ pub record Stored (c : Config) (incoming : ℕ) (e x : Endpoint) (ring ring' : L
   pub wide : has_ended v.state ≡ false → v.state ≢ Closed → incoming ≤ v.rcv_wnd + x.receive.len + 16384
   pub waiting : Within v.rcv_wnd x.receive.runs
   pub readable : t.state ≢ SynSent → x.receive.len ≡ e.receive.len + more
+  pub size : length ring' ≡ length ring
+  pub unheard : t.state ≡ SynSent → (v.state ≡ SynSent) ⊎ (v.state ≡ Closed) → x.receive.len ≡ 0
+  pub over : t.state ≡ Closed → (v.state ≡ Closed) × (more ≡ 0)
   pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (read : ℕ)
     → Follows stream read e ring t → Agrees stream g.seq text → Follows stream read x ring' v
   pub begins : t.state ≡ SynSent → v.state ≢ SynSent → v.state ≢ Closed
@@ -963,6 +972,9 @@ stored-none c incoming e x ring t g text out u is valid step none-kept =
     wide = grind only (is.wide, window);
     waiting = within-more _ u.rcv_wnd x.receive.runs is.waiting (omega window);
     readable = grind only (is.len);
+    size = refl;
+    unheard = is.unheard;
+    over = λ ended. ((moved t g u out (valid, grind only (ended)) step).over ended, refl);
     theirs = λ old stream read follows _.
       let does = moved t g u out (valid, old) step in
       record {
@@ -1021,6 +1033,9 @@ stored c incoming e y x ring ring' t g text out more u is valid step some-kept l
     wide = grind only (is.wide, left, within.0, puts.len, fills);
     waiting = rw left within.1;
     readable = λ _. puts.len ∙ ap (λ n. n + more) (is.len old);
+    size = puts.size;
+    unheard = λ new. absurd (old new);
+    over = λ ended. absurd (grind only (kept.after, ended));
     theirs = λ _ stream read follows agrees.
       let at : read + e.receive.len ≡ t.rcv = grind only (follows.next, kept.after) in
       record {
@@ -1151,6 +1166,9 @@ arrived c now incoming outgoing e x z w ring ring' t u v h text seq ack out more
     sound = still_;
     does = steps u out _ current step is.fills refl answers;
     readable = λ old. rw receive (is.readable old);
+    size = is.size;
+    unheard = λ new after. rw receive (is.unheard new after);
+    over = is.over;
     acked = rw send all.1;
     ours = λ stream ring size holds. rw send (all.3 stream ring size holds);
     theirs = λ old stream read follows agrees.
@@ -1307,6 +1325,9 @@ drops-old c now incoming outgoing e w ring h text t seq ack old was keeps timer 
   sound = kept-sound c incoming outgoing e w t was keeps timer;
   does = drops old refl refl;
   readable = λ _. rw keeps.1.1 omega;
+  size = refl;
+  unheard = λ new _. rw keeps.1.1 (was.early new);
+  over = λ ended. (ended, refl);
   acked = rw keeps.1.0 omega;
   ours = λ stream ring _ holds. rw keeps.1.0 holds;
   theirs = λ _ stream read follows _. record { holds = rw keeps.1.1 follows.holds; next = rw keeps.1.1 follows.next };

@@ -235,7 +235,11 @@ pub record Arrived (c : Config) (now incoming outgoing : ℕ) (e e' : Endpoint) 
     (n : Notices) (t : Tcb) (seq ack : ℕ) (t' : Tcb) : Type 0 where
   pub sound : Sound c incoming outgoing e' t'
   pub does : Advances c now e e' t h (length text) seq ack t' n
+  pub size : length ring' ≡ length ring
   pub readable : t.state ≢ SynSent → e'.receive.len ≡ e.receive.len + n.readable
+  -- Nothing can be read before the peer's SYN, and nothing more once the connection is closed.
+  pub unheard : t.state ≡ SynSent → (t'.state ≡ SynSent) ⊎ (t'.state ≡ Closed) → e'.receive.len ≡ 0
+  pub over : t.state ≡ Closed → (t'.state ≡ Closed) × (n.readable ≡ 0)
   pub acked : e'.send.len + n.acked ≡ e.send.len
   pub ours : (stream : ℕ → ℕ) (out : List ℕ) → length out ≡ outgoing → Speaks stream e out t → Speaks stream e' out t'
   pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (read : ℕ)

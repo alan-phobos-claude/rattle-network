@@ -626,6 +626,7 @@ impl Endpoint {
             (outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now incoming outgoing self.old t
             → (t' : state_spec.Tcb) × spec.Nexts config.now incoming outgoing self.old self.new result t t'
         }
+        ensures len { self.new.send.len ≡ self.old.send.len }
         ensures urges { spec.Urges config.now now incoming self.old self.new result }
         ensures acks {
             result ≡ None → self.new.connection.state ≢ types.state-State.Closed → self.new.connection.state ≢ types.state-State.SynSent
@@ -677,6 +678,7 @@ impl Endpoint {
             (size outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now size outgoing self.old t
             → (t' : state_spec.Tcb) × parts.Unusually config.now size outgoing self.old self.new result t t'
         }
+        ensures len { self.new.send.len ≡ self.old.send.len }
         ensures urges { spec.Urges config.now now incoming self.old self.new result }
     {
         if let Answer::Refusal(reply) = self.answer {
@@ -785,6 +787,7 @@ impl Endpoint {
         requires sound { (config : types.endpoint-Config) × (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config incoming outgoing self.old }
         requires busy { (t : state_spec.Tcb) → state_spec.Is self.old.connection t → parts.IsBusy self.old t }
         ensures picks { (config : types.endpoint-Config) → parts.Pick config self.old self.new (Some (0, result.0, result.1)) }
+        ensures len { self.new.send.len ≡ self.old.send.len }
         ensures sides { (self.new.stamps ≡ self.old.stamps) × (self.new.edge ≡ self.old.edge) }
     {
         if self.send.sent != 0 {
