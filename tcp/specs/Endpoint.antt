@@ -335,6 +335,13 @@ pub record HasOptions (c : Config) (d : Connection) (s : Segment) : Type 0 where
   pub timestamps : is_some s.timestamps ≡ d.terms.timestamps
 
 -- What has to go out does.
+-- RFC 7323, 3.2 and 4.3: a segment without a SYN echoes TS.Recent, and its ACK is the new Last.ACK.sent.
+pub record HasStamps (old new : Stamps) (s : Segment) : Type 0 where
+  pub on : is_some s.timestamps ≡ old.is_on
+  pub echo : (value echoed : ℕ) → s.timestamps ≡ some (value, echoed) → echoed ≡ old.recent
+  pub acked : new.acked ≡ s.control.acknowledgment
+  pub same : (new.is_on ≡ old.is_on) × (new.base ≡ old.base) × (new.recent ≡ old.recent) × (new.recent_at ≡ old.recent_at)
+
 pub record Urges (c : Config) (now : ℕ) (e e' : Endpoint) (result : Option Segment) : Type 0 where
   pub refuses : (reply : Reply) (s : Segment) → e.answer ≡ Refusal reply → refusal_of reply ≡ some s → result ≡ some s
   pub syn : e.connection.syn_acked ≡ false → e.connection.state ≢ Closed → e.answer ≡ types.endpoint-Answer.Syn
@@ -351,7 +358,8 @@ pub record Urges (c : Config) (now : ℕ) (e e' : Endpoint) (result : Option Seg
   pub small : c.nagle ≡ true → 0 < e.connection.send_window → (s : Segment) → result ≡ some s
     → e.send.sent < e'.send.sent → s.fin ≡ false
     → (s.count ≡ e.congestion.mss) ⊎ (s.offset ≡ 0) ⊎ (e.connection.max_send_window / 2 ≤ s.count)
-  pub idle : result ≡ none → e'.send ≡ e.send
+  pub idle : result ≡ none → (e'.send ≡ e.send) × (e'.stamps ≡ e.stamps)
+  pub stamps : (s : Segment) → result ≡ some s → s.control.syn ≡ false → s.control.rst ≡ false → HasStamps e.stamps e'.stamps s
 
 -- ---- What the user does
 
@@ -401,6 +409,8 @@ IsSize size = (0 < size) × (size ≤ 1073741824)
 pub record Begins (c : Config) (incoming : ℕ) (e : Endpoint) (t : Tcb) : Type 0 where
   pub sound : (outgoing : ℕ) → IsSize outgoing → Sound c incoming outgoing e t
   pub iss : (t.una ≡ t.iss) × (t.nxt ≡ t.iss + 1)
+  -- `next` has the SYN.
+  pub first : e.answer ≡ types.endpoint-Answer.Syn
   -- Our stream starts behind the SYN, and the peer's behind its own.
   pub ours : (stream : ℕ → ℕ) (ring : List ℕ) → Speaks stream e ring t
   pub theirs : t.state ≢ SynSent → (stream : ℕ → ℕ) (ring : List ℕ) → Follows stream t.rcv e ring t

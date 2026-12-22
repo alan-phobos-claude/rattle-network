@@ -711,6 +711,7 @@ impl Endpoint {
         requires tcb { parts.HasTcb self.old.connection }
         ensures times { parts.TimesOut config.now self.old self.new }
         ensures syn { self.old.connection.syn_acked ≡ false → self.new.answer ≡ types.endpoint-Answer.Syn }
+        ensures stamps { self.new.stamps ≡ self.old.stamps }
         ensures lost { self.old.connection.syn_acked ≡ true → parts.IsLost self.new }
     {
         let is_syn = !self.connection.syn_acked;
@@ -729,8 +730,8 @@ impl Endpoint {
         requires { self.old.connection.syn_acked ≡ false }
         ensures next { (size outgoing : ℕ) (t : state_spec.Tcb) → spec.Sound config.now size outgoing self.old t → parts.Unusually config.now size outgoing self.old self.new result t t }
         ensures syn { self.old.answer ≡ types.endpoint-Answer.Syn → (s : types.endpoint-Segment) × (result ≡ Some s) × (s.control.syn ≡ true) }
-        ensures options { (s : types.endpoint-Segment) → result ≡ Some s → spec.HasOptions config.now self.old.connection s }
-        ensures same { self.new.send ≡ self.old.send }
+        ensures options { (s : types.endpoint-Segment) → result ≡ Some s → (s.control.syn ≡ true) × spec.HasOptions config.now self.old.connection s }
+        ensures same { (self.new.send ≡ self.old.send) × (self.new.stamps ≡ self.old.stamps) }
     {
         if !matches!(self.answer, Answer::Syn) {
             return None;
@@ -760,7 +761,9 @@ impl Endpoint {
     }
 
     #[inline(always)]
-    fn stamp(&self, now: u64) -> (u32, u32) {
+    fn stamp(&self, now: u64) -> (u32, u32)
+        ensures { result.1 ≡ self.now.stamps.recent }
+    {
         (ticks(now).wrapping_add(self.stamps.base), self.stamps.recent)
     }
 
@@ -769,7 +772,8 @@ impl Endpoint {
         requires open { (self.old.connection.syn_acked ≡ true) × (self.old.connection.state ≢ types.state-State.Closed) }
         requires sound { (config : types.endpoint-Config) × (incoming : ℕ) × (outgoing : ℕ) × spec.IsSound config incoming outgoing self.old }
         requires busy { (t : state_spec.Tcb) → state_spec.Is self.old.connection t → parts.IsBusy self.old t }
-        ensures { (config : types.endpoint-Config) → parts.Pick config self.old self.new (Some (0, result.0, result.1)) }
+        ensures picks { (config : types.endpoint-Config) → parts.Pick config self.old self.new (Some (0, result.0, result.1)) }
+        ensures stamps { self.new.stamps ≡ self.old.stamps }
     {
         if self.send.sent != 0 {
             return (1, false);
@@ -871,7 +875,8 @@ impl Endpoint {
     ) -> Segment
         requires tcb { parts.HasTcb self.old.connection }
         requires size { incoming ≤ 1073741824 }
-        ensures { parts.Cuts self.old self.new sequence offset count fin result }
+        ensures cuts { parts.Cuts self.old self.new sequence offset count fin result }
+        ensures stamps { spec.HasStamps self.old.stamps self.new.stamps result }
     {
         let expected = self.connection.expected;
         let window = self.offer(config, incoming);
@@ -941,7 +946,7 @@ impl Endpoint {
         ensures timer { timer_spec.Sound config.now.timers self.new.timer }
         ensures rests { (t : state_spec.Tcb) → state_spec.Is self.old.connection t → parts.Waits self.new t }
         ensures waits { timer_spec.WaitsFor config.now.timers self.old.timer now self.new.timer.wait self.new.timer }
-        ensures notes { (self.new.answer ≡ self.old.answer) × (self.new.resend ≡ self.old.resend) }
+        ensures notes { (self.new.answer ≡ self.old.answer) × (self.new.resend ≡ self.old.resend) × (self.new.stamps ≡ self.old.stamps) }
     {
         let is_waiting = self.send.len != self.send.sent || self.has_closed() && !self.connection.fin_sent;
         let is_shut = self.connection.syn_acked && self.connection.send_window == 0;

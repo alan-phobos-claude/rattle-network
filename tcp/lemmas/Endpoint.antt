@@ -66,6 +66,7 @@ pub record IsCareful (nagle : Bool) (old new : Endpoint) (result : Option (ℕ �
     → old.send.sent < new.send.sent → fin ≡ false
     → (count ≡ old.congestion.mss) ⊎ (offset ≡ 0) ⊎ (old.connection.max_send_window / 2 ≤ count)
   pub idle : result ≡ none → new.send ≡ old.send
+  pub stamps : new.stamps ≡ old.stamps
 
 -- After a timeout, all that is in flight may be lost.
 pub record IsLost (e : Endpoint) : Type 0 where
@@ -356,6 +357,7 @@ stamped c incoming e stamps t begins may = record {
       opening = s.opening; timer = s.timer; stamps = may;
     };
   iss = begins.iss;
+  first = begins.first;
   ours = begins.ours;
   theirs = λ state stream ring.
     let follows = begins.theirs state stream ring in

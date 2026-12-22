@@ -11,8 +11,8 @@ from Rattle.tcp.crate.needs use
     endpoint-impl-Endpoint-accept-returns-goal, endpoint-impl-Endpoint-accept-start-endpoint-requires-clause-tcb-goal,
     endpoint-impl-Endpoint-connect-returns-goal, endpoint-impl-Endpoint-connect-start-requires-clause-tcb-goal,
     endpoint-impl-Endpoint-fresh-returns-clause-picks-goal, endpoint-impl-Endpoint-lost-returns-clause-picks-goal,
-    endpoint-impl-Endpoint-lost-returns-then-window-ne0-clause-picks-goal, endpoint-impl-Endpoint-probe-returns-goal,
-    endpoint-impl-Endpoint-probe-returns-then-len-ne0-goal,
+    endpoint-impl-Endpoint-lost-returns-then-window-ne0-clause-picks-goal, endpoint-impl-Endpoint-probe-returns-clause-picks-goal,
+    endpoint-impl-Endpoint-probe-returns-then-len-ne0-clause-picks-goal,
     endpoint-impl-Endpoint-read-returns-clause-reads-goal,
     endpoint-impl-Endpoint-next-has_news-requires-clause-tcb-goal,
     endpoint-impl-Endpoint-next-returns-clause-next-goal,
@@ -42,6 +42,7 @@ from Rattle.tcp.crate.needs use
     endpoint-impl-Endpoint-arrives-repeated-requires-goal,
     endpoint-impl-Endpoint-unusual-returns-in-Close-clause-urges-goal,
     endpoint-impl-Endpoint-lost-returns-then-place-ne0-clause-again-goal,
+    endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-urges-goal,
     endpoint-window-returns-goal
 from Rattle.tcp.specs.State use is_time_wait
 from Rattle.tcp.specs.Endpoint use Answers, Arrived, is_outdated, remembered
@@ -52,6 +53,7 @@ from Rattle.tcp.specs.Lemmas.Endpoint use
 from Rattle.tcp.specs.Lemmas.Endpoint use IsAlike, IsReady, at-number, consumed, Passed, TimesOut, advances-none, due-sound, from-earlier, gives-up, heard, kept-sound, nexts, nexts-none, nothing-lost, passed-settle, passed-unusual, passed-usual, picks-new, picks-old, power, says-ack, says-text, stamped, still, window-is, without-answer
 from Rattle.tcp.specs.Endpoint use Accepts, IsReset, is_following, same
 from Rattle.tcp.specs.Timer use Sound as IsSoundTimer
+use Rattle.tcp.types as types
 from Rattle.tcp.types use Closed, Idle, Loss, endpoint-Segment as Segment
 from std.Option use Option, none, some
 from Rattle.tcp.specs.Congestion use place
@@ -162,8 +164,8 @@ endpoint-impl-Endpoint-fresh-returns-clause-picks known = λ incoming outgoing t
     known.borrow-sent-2.new known.flight-flight.result known.min-count.result known.after-if-fin_waits.fin t was ready flight
     known.sent.ensures.value known.advance.ensures.value alike (known.sent-2.ensures.value.sound known.args.config.now.timers was.timer))
 
-pub endpoint-impl-Endpoint-probe-returns-then-len-ne0 {𝓁} : endpoint-impl-Endpoint-probe-returns-then-len-ne0-goal {𝓁}
-endpoint-impl-Endpoint-probe-returns-then-len-ne0 known = λ c incoming outgoing t was.
+pub endpoint-impl-Endpoint-probe-returns-then-len-ne0-clause-picks {𝓁} : endpoint-impl-Endpoint-probe-returns-then-len-ne0-clause-picks-goal {𝓁}
+endpoint-impl-Endpoint-probe-returns-then-len-ne0-clause-picks known = λ c incoming outgoing t was.
   let e = known.args.self.old in
   let opened-is = known.requires.open in
   let unsent : t.fin_sent ≡ false = grind only (known.if-fin_sent.is, was.is.fin_sent) in
@@ -179,8 +181,8 @@ endpoint-impl-Endpoint-probe-returns-then-len-ne0 known = λ c incoming outgoing
   rw known.end-self (picks-new c incoming outgoing e known.borrow-sent.new known.borrow-advance.new e.congestion e.timer
     0 1 false t was ready (omega texts) known.sent.ensures.value known.advance.ensures.value (was.congestion, refl, refl, refl) was.timer)
 
-pub endpoint-impl-Endpoint-probe-returns {𝓁} : endpoint-impl-Endpoint-probe-returns-goal {𝓁}
-endpoint-impl-Endpoint-probe-returns known = λ c incoming outgoing t was.
+pub endpoint-impl-Endpoint-probe-returns-clause-picks {𝓁} : endpoint-impl-Endpoint-probe-returns-clause-picks-goal {𝓁}
+endpoint-impl-Endpoint-probe-returns-clause-picks known = λ c incoming outgoing t was.
   let e = known.args.self.old in
   let opened-is = known.requires.open in
   let unsent : t.fin_sent ≡ false = grind only (known.if-fin_sent.is, was.is.fin_sent) in
@@ -281,7 +283,7 @@ endpoint-impl-Endpoint-unusual-returns-in-KeepAlive-clause-next known = λ incom
     (keeps.1.1, keeps.4) kept (same refl)
     (λ stream ring holds. rw keeps.1.0 holds) at.1
     (inr (omega (known.wrapping_sub-sequence.ensures.low_bits, is.is.una)))
-    known.segment.ensures.value)
+    known.segment.ensures.cuts)
 
 pub endpoint-impl-Endpoint-unusual-segment-in-Probe-requires-clause-tcb {𝓁} : endpoint-impl-Endpoint-unusual-segment-in-Probe-requires-clause-tcb-goal {𝓁}
 endpoint-impl-Endpoint-unusual-segment-in-Probe-requires-clause-tcb known = 
@@ -296,7 +298,7 @@ endpoint-impl-Endpoint-unusual-segment-in-Probe-requires-clause-tcb known =
   let is = kept-sound c incoming outgoing e m t was keeps known.settle.ensures.timer in
   let probed = still c incoming outgoing m m.congestion known.borrow-probed.new m.edge m.answer m.resend m.stamps t is
       is.congestion refl is.recover is.opening known.probed.ensures.value.sound (λ on. on) in
-  let picks = known.probe-count.ensures.value c incoming outgoing t probed in
+  let picks = known.probe-count.ensures.picks c incoming outgoing t probed in
   (picks.0, picks.1.sound.is)
 
 pub endpoint-impl-Endpoint-unusual-returns-in-Probe-clause-next {𝓁} : endpoint-impl-Endpoint-unusual-returns-in-Probe-clause-next-goal {𝓁}
@@ -308,10 +310,10 @@ endpoint-impl-Endpoint-unusual-returns-in-Probe-clause-next known = λ incoming 
   let is = kept-sound c incoming outgoing e m t was keeps known.settle.ensures.timer in
   let probed = still c incoming outgoing m m.congestion known.borrow-probed.new m.edge m.answer m.resend m.stamps t is
       is.congestion refl is.recover is.opening known.probed.ensures.value.sound (λ on. on) in
-  let picks = known.probe-count.ensures.value c incoming outgoing t probed in
+  let picks = known.probe-count.ensures.picks c incoming outgoing t probed in
   (picks.0, says-text c incoming outgoing known.borrow-probe.new.connection.unacked 0 known.probe-count.result.0 known.probe-count.result.1
     e _ known.borrow-probe.new known.args.self.new known.segment-in-Probe.result t picks.0
-    (keeps.1, keeps.4) picks.1 (grind only (picks.1.sound.is.una)) known.segment-in-Probe.ensures.value)
+    (keeps.1, keeps.4) picks.1 (grind only (picks.1.sound.is.una)) known.segment-in-Probe.ensures.cuts)
 
 pub endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-next {𝓁} : endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-next-goal {𝓁}
 endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-next known = λ incoming outgoing t was.
@@ -396,7 +398,7 @@ endpoint-impl-Endpoint-unusual-returns-clause-next known = λ incoming outgoing 
   let field = known.in_ok-offset.field-0 in
   (picks.0, says-text c incoming outgoing known.wrapping_add-sequence.result field.0 field.1 field.2
     e _ known.borrow-lost.new known.args.self.new known.segment-2.result t picks.0
-    due.1 (rw known.in_ok-offset.is at picks.1) (omega known.wrapping_add-sequence.ensures.low_bits) known.segment-2.ensures.value)
+    due.1 (rw known.in_ok-offset.is at picks.1) (omega known.wrapping_add-sequence.ensures.low_bits) known.segment-2.ensures.cuts)
 
 pub endpoint-impl-Endpoint-next-segment-requires-clause-tcb {𝓁} : endpoint-impl-Endpoint-next-segment-requires-clause-tcb-goal {𝓁}
 endpoint-impl-Endpoint-next-segment-requires-clause-tcb known = 
@@ -419,7 +421,7 @@ endpoint-impl-Endpoint-next-returns-in-Some-clause-next known = λ outgoing t wa
   (picks.0, nexts c incoming outgoing e known.args.self.new known.segment.result t picks.0
     (says-text c incoming outgoing known.wrapping_add-sequence.result field.0 field.1 field.2
       e e known.borrow-fresh.new known.args.self.new known.segment.result t picks.0
-      ((refl, refl), refl) (rw known.in-Some.is at picks.1) (omega known.wrapping_add-sequence.ensures.low_bits) known.segment.ensures.value))
+      ((refl, refl), refl) (rw known.in-Some.is at picks.1) (omega known.wrapping_add-sequence.ensures.low_bits) known.segment.ensures.cuts))
 
 pub endpoint-impl-Endpoint-next-returns-in-Some-2-clause-next {𝓁} : endpoint-impl-Endpoint-next-returns-in-Some-2-clause-next-goal {𝓁}
 endpoint-impl-Endpoint-next-returns-in-Some-2-clause-next known = λ outgoing t was.
@@ -577,7 +579,7 @@ endpoint-impl-Endpoint-next-returns-then-has_news-clause-next known = λ outgoin
       known.if-is_closed.is, passed.1.sound.is.state) in
   (u, nexts c incoming outgoing e known.args.self.new known.segment-then-has_news.result t u
     (says-ack c incoming outgoing m.connection.next e m known.args.self.new known.segment-then-has_news.result t u
-      settled.sides settled.sound settled.does settled.ours after (inl (sym settled.sound.is.nxt)) known.segment-then-has_news.ensures.value))
+      settled.sides settled.sound settled.does settled.ours after (inl (sym settled.sound.is.nxt)) known.segment-then-has_news.ensures.cuts))
 
 -- ---- What arrives
 
@@ -845,7 +847,8 @@ endpoint-impl-Endpoint-unusual-returns-in-Close-clause-urges known =
     again = λ _ _ stays. absurd (grind only (stays, lingers, was.is.state));
     options = grind;
     small = grind;
-    idle = λ _. rw known.end-self known.settle.ensures.same.1.0;
+    idle = λ _. rw known.end-self (known.settle.ensures.same.1.0, known.settle.ensures.notes.2);
+    stamps = grind;
   }
 
 pub endpoint-impl-Endpoint-lost-returns-then-place-ne0-clause-again {𝓁} : endpoint-impl-Endpoint-lost-returns-then-place-ne0-clause-again-goal {𝓁}
@@ -867,3 +870,32 @@ endpoint-impl-Endpoint-lost-returns-then-place-ne0-clause-again known = λ is bu
   let text : t.nxt ≡ t.una + e.send.sent + one t.fin_sent = grind only (was.sent, known.requires.open, was.is.syn_acked, valid.starts, valid.sent, some) in
   absurd (grind only (known.after-if-count-eq0-2.branch, known.after-if-fin_sent-2.branch, known.min-2.ensures.value,
     known.min-count-2.ensures.value, known.left.is, place, room, text, some, was.congestion.mss, was.is.fin_sent))
+
+pub endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-urges {𝓁} : endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-urges-goal {𝓁}
+endpoint-impl-Endpoint-unusual-returns-then-not-syn_acked-clause-urges known =
+  let t = known.requires.sound.2.0 in
+  let was = known.requires.sound.2.1 in
+  let e = known.args.self.old in
+  let m = known.borrow-settle.new in
+  let d = known.match-due.self in
+  let keeps = known.settle.ensures.same in
+  let notes = known.settle.ensures.notes in
+  let same : (d.connection ≡ e.connection) × (d.send ≡ e.send) × (d.stamps ≡ e.stamps) = elim known.match-due.branch [
+      | inl way ↦ rw way.self-is (keeps.0, keeps.1.0, notes.2)
+      | inr way ↦ rw way.self-is (way.timed_out.ensures.times.same.0 ∙ keeps.0, way.timed_out.ensures.times.same.1.0 ∙ keeps.1.0,
+          way.timed_out.ensures.stamps ∙ notes.2)
+    ] in
+  let first : e.connection.syn_acked ≡ false = grind only (same, known.if-not-syn_acked.is) in
+  let answer : e.answer ≡ types.endpoint-Answer.Syn → d.answer ≡ types.endpoint-Answer.Syn = λ is. elim known.match-due.branch [
+      | inl way ↦ rw way.self-is (notes.0 ∙ is)
+      | inr way ↦ rw way.self-is (way.timed_out.ensures.syn (grind only (keeps, first)))
+    ] in
+  record {
+    refuses = grind only (known.in_default.is);
+    syn = λ _ _ is _. known.syn.ensures.syn (answer is);
+    again = λ is. absurd (grind only (is, first));
+    options = λ s is _. rw same.0 at (known.syn.ensures.options s is).1;
+    small = λ _ _ s _ more. absurd (grind only (more, known.syn.ensures.same, same));
+    idle = λ _. (known.syn.ensures.same.0 ∙ same.1, known.syn.ensures.same.1 ∙ same.2);
+    stamps = λ s is no_flag. absurd (grind only (no_flag, known.syn.ensures.options s is));
+  }
