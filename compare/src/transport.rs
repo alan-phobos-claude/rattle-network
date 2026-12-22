@@ -251,6 +251,14 @@ fn test_udp(ours: &Stack) {
         let datagram = ours.datagram(is_v6, &pair, &[1, 2, 10], &zeros[6..8], 1);
         assert_eq!(datagram[6..8], [0xff, 0xff]);
         assert_eq!(ours.udp_parse(is_v6, &pair, &datagram), Some([1, 2, 10]));
+        // Large ones, up to the largest that fits in an IP packet.
+        for len in [2048, 2049, if is_v6 { 65535 } else { 65515 }] {
+            let payload = vec![0xa5; len - 8];
+            let datagram = ours.datagram(is_v6, &pair, &[1234, 5678, len as u32], &payload, 0);
+            let mut counts = Counts::default();
+            same_udp(ours, is_v6, &pair, &datagram, &mut counts);
+            assert_eq!(counts.both_read, 1);
+        }
     }
 }
 
