@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-//! UDP against smoltcp's.
+//! UDP and IPv6 against smoltcp's.
 //!
 //! Where the two differ on purpose, `udp_refused_only_by_smoltcp` and `udp_accepted_only_by_smoltcp` say so. The tests
 //! count those packets and check that nothing else differs.
 
 use crate::{Random, by_definition, rattle_function, time};
 use smoltcp::phy::ChecksumCapabilities;
-use smoltcp::wire::{IpAddress, Ipv4Address, Ipv6Address, UdpPacket, UdpRepr};
+use smoltcp::wire::{IpAddress, Ipv4Address, Ipv6Address, Ipv6Packet, UdpPacket, UdpRepr};
 use std::ffi::c_void;
 use std::hint::black_box;
 use std::mem::transmute;
@@ -19,14 +19,29 @@ type Pair = [[u8; 16]; 2];
 type UdpFields = [u32; 3];
 type UdpParse = unsafe extern "C" fn(bool, *const Pair, *const u8, usize, *mut UdpFields) -> bool;
 type UdpEmit = unsafe extern "C" fn(bool, *const Pair, *const UdpFields, *const u8, usize, *mut [u8; 8]);
+/// traffic_class, flow_label, payload_len, next_header and hop_limit.
+type Ipv6Fields = [u32; 5];
+type Ipv6Parse = unsafe extern "C" fn(*const u8, usize, *mut Ipv6Fields, *mut Pair) -> bool;
+type Ipv6Emit = unsafe extern "C" fn(*const Ipv6Fields, *const Pair, *mut [u8; 40]);
 
 #[derive(Clone, Copy)]
 struct Stack {
+    ipv6_parse: Ipv6Parse,
+    ipv6_emit: Ipv6Emit,
     udp_parse: UdpParse,
     udp_emit: UdpEmit,
 }
 
 impl Stack {
+    fn ipv6_parse(&self, packet: &[u8]) -> Option<(Ipv6Fields, Pair)> {
+        let (mut fields, mut pair) = ([0; 5], [[0; 16]; 2]);
+        unsafe { (self.ipv6_parse)(packet.as_ptr(), packet.len(), &mut fields, &mut pair) }.then_some((fields, pair))
+    }
+    fn ipv6_emit(&self, fields: &Ipv6Fields, pair: &Pair) -> [u8; 40] {
+        let mut header = [0; 40];
+        unsafe { (self.ipv6_emit)(fields, pair, &mut header) };
+        header
+    }
     fn udp_parse(&self, is_v6: bool, pair: &Pair, datagram: &[u8]) -> Option<UdpFields> {
         let mut fields = [0; 3];
         unsafe { (self.udp_parse)(is_v6, pair, datagram.as_ptr(), datagram.len(), &mut fields) }.then_some(fields)
@@ -41,6 +56,8 @@ impl Stack {
 fn rattle() -> Stack {
     unsafe {
         Stack {
+            ipv6_parse: transmute::<*mut c_void, Ipv6Parse>(rattle_function("rattle_ipv6_parse")),
+            ipv6_emit: transmute::<*mut c_void, Ipv6Emit>(rattle_function("rattle_ipv6_emit")),
             udp_parse: transmute::<*mut c_void, UdpParse>(rattle_function("rattle_udp_parse")),
             udp_emit: transmute::<*mut c_void, UdpEmit>(rattle_function("rattle_udp_emit")),
         }
@@ -82,7 +99,40 @@ unsafe extern "C" fn smoltcp_udp_emit(
     unsafe { (*header).copy_from_slice(&buffer[..8]) };
 }
 
-const SMOLTCP: Stack = Stack { udp_parse: smoltcp_udp_parse, udp_emit: smoltcp_udp_emit };
+/// `Ipv6Repr` has no traffic class or flow label, so both of these use `Ipv6Packet`.
+unsafe extern "C" fn smoltcp_ipv6_parse(start: *const u8, len: usize, fields: *mut Ipv6Fields, pair: *mut Pair) -> bool {
+    let Ok(p) = Ipv6Packet::new_checked(unsafe { from_raw_parts(start, len) }) else { return false };
+    // `new_checked` leaves this to `Ipv6Repr::parse`.
+    if p.version() != 6 {
+        return false;
+    }
+    unsafe {
+        *fields = [
+            p.traffic_class() as u32, p.flow_label(), p.payload_len() as u32, u8::from(p.next_header()) as u32,
+            p.hop_limit() as u32,
+        ];
+        *pair = [p.src_addr().octets(), p.dst_addr().octets()];
+    }
+    true
+}
+
+unsafe extern "C" fn smoltcp_ipv6_emit(fields: *const Ipv6Fields, pair: *const Pair, header: *mut [u8; 40]) {
+    let (f, pair, bytes) = unsafe { (&*fields, &*pair, &mut *header) };
+    let mut p = Ipv6Packet::new_unchecked(&mut bytes[..]);
+    p.set_version(6);
+    p.set_traffic_class(f[0] as u8);
+    p.set_flow_label(f[1]);
+    p.set_payload_len(f[2] as u16);
+    p.set_next_header((f[3] as u8).into());
+    p.set_hop_limit(f[4] as u8);
+    p.set_src_addr(pair[0].into());
+    p.set_dst_addr(pair[1].into());
+}
+
+const SMOLTCP: Stack = Stack {
+    ipv6_parse: smoltcp_ipv6_parse, ipv6_emit: smoltcp_ipv6_emit,
+    udp_parse: smoltcp_udp_parse, udp_emit: smoltcp_udp_emit,
+};
 
 fn random_pair(random: &mut Random) -> Pair {
     [0; 2].map(|_: u8| [0; 16].map(|_: u8| random.next() as u8))
@@ -201,6 +251,37 @@ fn test_udp(ours: &Stack) {
     }
 }
 
+/// Nothing differs here.
+fn same_ipv6(ours: &Stack, packet: &[u8], counts: &mut Counts) {
+    let read = ours.ipv6_parse(packet);
+    assert_eq!(read, SMOLTCP.ipv6_parse(packet), "{packet:x?}");
+    let Some((fields, pair)) = read else {
+        counts.both_refused += 1;
+        return;
+    };
+    counts.both_read += 1;
+    let header = ours.ipv6_emit(&fields, &pair);
+    assert_eq!(header, SMOLTCP.ipv6_emit(&fields, &pair));
+    assert_eq!(header, packet[..40]);
+}
+
+fn test_ipv6(ours: &Stack) {
+    let mut random = Random(0x6666_5432_1abc);
+    let mut counts = Counts::default();
+    for round in 0..1_000_000 {
+        let payload_len = random.below(40);
+        let mut packet: Vec<u8> = (0..40 + payload_len).map(|_| random.next() as u8).collect();
+        packet[0] = 0x60 + packet[0] % 16;
+        packet[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
+        if round % 9 == 0 {
+            packet[0] = random.next() as u8;
+        }
+        mutate(&mut random, round, &mut packet);
+        same_ipv6(ours, &packet, &mut counts);
+    }
+    println!("IPv6: {counts:?}");
+}
+
 /// Every place in every file of smoltcp's fuzzer's corpus, as if a packet started there.
 fn corpus(mut each: impl FnMut(&[u8])) {
     let Some(smoltcp) = std::env::var_os("SMOLTCP") else { return };
@@ -222,9 +303,11 @@ fn addresses_before(packet: &[u8]) -> Option<(Pair, &[u8])> {
 pub fn test() {
     let ours = rattle();
     test_udp(&ours);
+    test_ipv6(&ours);
 
-    let mut udp = Counts::default();
+    let (mut udp, mut ipv6) = (Counts::default(), Counts::default());
     corpus(|packet| {
+        same_ipv6(&ours, packet, &mut ipv6);
         for is_v6 in [false, true] {
             same_udp(&ours, is_v6, &[[0; 16]; 2], packet, &mut udp);
         }
@@ -232,13 +315,13 @@ pub fn test() {
             same_udp(&ours, false, &pair, payload, &mut udp);
         }
     });
-    println!("UDP in smoltcp's corpus: {udp:?}");
+    println!("smoltcp's corpus: UDP {udp:?}, IPv6 {ipv6:?}");
 }
 
 pub fn bench() {
     let ours = rattle();
     let mut random = Random(77);
-    let line = |what: String, ours: f64, smoltcp: f64| println!("{what:24} {ours:8.1} {:>8} {smoltcp:8.1}", "");
+    let line = |what: String, ours: f64, smoltcp: f64| println!("{what:24} {ours:8.1} {smoltcp:8.1}");
     for (is_v6, len) in [(false, 0), (false, 1472), (true, 1452)] {
         let pair = random_pair(&mut random);
         let payload: Vec<u8> = (0..len).map(|_| random.next() as u8).collect();
@@ -254,4 +337,11 @@ pub fn bench() {
         });
         line(format!("UDP/IPv{version} emit, {len}"), took(&ours), took(&SMOLTCP));
     }
+
+    let (fields, pair) = ([0xb8, 0x12345, 100, 17, 64], random_pair(&mut random));
+    let packet = [&ours.ipv6_emit(&fields, &pair)[..], &[0; 100]].concat();
+    let took = |s: &Stack| time(200_000, || { black_box(black_box(s).ipv6_parse(black_box(&packet))); });
+    line("IPv6 parse".into(), took(&ours), took(&SMOLTCP));
+    let took = |s: &Stack| time(200_000, || { black_box(black_box(s).ipv6_emit(black_box(&fields), black_box(&pair))); });
+    line("IPv6 emit".into(), took(&ours), took(&SMOLTCP));
 }

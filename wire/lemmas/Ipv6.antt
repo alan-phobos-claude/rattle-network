@@ -6,7 +6,7 @@ from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌
 from Rattle.wire.specs.Ipv6 use Encodes, decode, encode, fields, is_valid
 from Rattle.wire.types use ipv6-Header as Header
 from native.Bool use eqb, leb
-from native.List use drop, length, length-append, take, take-append_of_le, take_of_length-le
+from native.List use drop, length, length-append, take, take-append_of_le, take-take, take_of_length-le
 from std.Bool use Bool, cond, true, ◌&&◌
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Option use none, some
@@ -27,6 +27,16 @@ drop-front : (a b : List ℕ) (n : ℕ) → length a ≡ n → drop n (a ++ b) �
 drop-front [] b n is = ap (λ k. drop k b) (sym is)
 drop-front (x ∷ a) b (suc n) is = drop-front a b n (omega is)
 drop-front (x ∷ a) b zero is = absurd (omega is)
+
+-- What `emit` does: each piece is written after the one before it, over whatever was there.
+pub written : (x s d z t a b c : List ℕ) → length x ≡ 8 → length s ≡ 16
+    → a ≡ x ++ z → b ≡ (take 8 (take 24 a) ++ s) ++ t → c ≡ take 24 b ++ d → c ≡ x ++ (s ++ d)
+written x s d z t a b c is_x is_s one two three =
+    let b_is : b ≡ (x ++ s) ++ t =
+      two ∙ ap (λ l. (l ++ s) ++ t) (take-take 8 24 a ∙ ap (take 8) one ∙ take-front x z 8 is_x) in
+    three ∙ ap (λ l. take 24 l ++ d) b_is
+    ∙ ap (λ l. l ++ d) (take-front (x ++ s) t 24 (omega (length-append x s, is_x, is_s)))
+    ∙ append_assoc x s d
 
 same_fields : (h : Header) (payload : List ℕ) → Encodes h → InRange h → fields (encode h ++ payload) ≡ h
 same_fields h payload e r = λ i. record {

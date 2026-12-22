@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! UDP by C's calling convention. An IPv4 address is in the first four of its 16 bytes.
+//! UDP and IPv6 by C's calling convention. An IPv4 address is in the first four of its 16 bytes.
 
 use core::slice::from_raw_parts;
 use wire::pseudo::Addresses;
-use wire::udp;
+use wire::{ipv6, udp};
 
 unsafe fn read_addresses(is_v6: bool, addresses: *const [[u8; 16]; 2]) -> Addresses {
     let [s, d] = unsafe { *addresses };
@@ -37,4 +37,38 @@ pub unsafe extern "C" fn rattle_udp_emit(
     let f = unsafe { *fields };
     let h = udp::Header { source_port: f[0] as u16, destination_port: f[1] as u16, len: f[2] as u16 };
     unsafe { *header = udp::emit(&addresses, &h, from_raw_parts(start, len)) };
+}
+
+/// The fields are traffic_class, flow_label, payload_len, next_header and hop_limit.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_ipv6_parse(
+    start: *const u8, len: usize, fields: *mut [u32; 5], addresses: *mut [[u8; 16]; 2],
+) -> bool {
+    match ipv6::parse(unsafe { from_raw_parts(start, len) }) {
+        None => false,
+        Some(h) => {
+            unsafe {
+                *fields = [
+                    h.traffic_class as u32, h.flow_label, h.payload_len as u32, h.next_header as u32, h.hop_limit as u32,
+                ];
+                *addresses = [h.source, h.destination];
+            }
+            true
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_ipv6_emit(fields: *const [u32; 5], addresses: *const [[u8; 16]; 2], header: *mut [u8; 40]) {
+    let (f, [source, destination]) = unsafe { (*fields, *addresses) };
+    let h = ipv6::Header {
+        traffic_class: f[0] as u8,
+        flow_label: f[1],
+        payload_len: f[2] as u16,
+        next_header: f[3] as u8,
+        hop_limit: f[4] as u8,
+        source,
+        destination,
+    };
+    unsafe { *header = ipv6::emit(&h) };
 }

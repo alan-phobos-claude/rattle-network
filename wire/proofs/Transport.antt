@@ -8,15 +8,17 @@ mod Transport ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleGenerated.Prelude use inl, inr
 from Rattle.wire.crate.needs use
-    pseudo-pseudo_sum-returns-goal, pseudo-segment_sum-returns-goal, udp-emit-returns-goal
+    ipv6-emit-returns-goal, pseudo-pseudo_sum-returns-goal, pseudo-segment_sum-returns-goal, udp-emit-returns-goal
 from Rattle.wire.specs.Checksum use ones_add, ones_sum
 from Rattle.wire.specs.Lemmas.Checksum use Bytes, Bytes-append, Bytes-each
+from Rattle.wire.specs.Ipv6 use before_addresses
+from Rattle.wire.specs.Lemmas.Ipv6 use written
 from Rattle.wire.specs.Lemmas.Pseudo use InRange, ones_sum-append, pseudo_header-Bytes, pseudo_header-even, pseudo_sum-v6, segment_sum-parts, three-parts
 from Rattle.wire.specs.Lemmas.Udp use Fits, emit-sum
 from Rattle.wire.specs.Pseudo use pseudo_header
 from Rattle.wire.specs.Udp use before_checksum, datagram_checksum
 from Rattle.wire.types use V4, V6, pseudo-Addresses as Addresses
-from native.List use get_elem?, length
+from native.List use drop, get_elem?, length, replicate, take
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use some
 from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
@@ -78,3 +80,17 @@ udp-emit-returns known =
         | inr way ↦ way.sent-is ∙ grind_qf
       ] in
     grind_qf
+
+pub ipv6-emit-returns {𝓁} : ipv6-emit-returns-goal {𝓁}
+ipv6-emit-returns known =
+    let h = known.args.header.now in
+    let old = known.borrow-index.new in
+    let fits : h.flow_label < 1048576 = known.requires.flow_label_fits in
+    let first : known.index.result.new ≡ before_addresses h = known.copy_from_slice.ensures.value ∙ grind_qf in
+    let second : known.borrow-index-2.new ≡ (take 8 (take 24 old) ++ h.source) ++ drop 24 old =
+      known.index-2.ensures.value.1 ∙ ap (λ l. (take 8 (take 24 old) ++ l) ++ drop 24 old) known.copy_from_slice-2.ensures.value in
+    let third : known.borrow-index-3.new ≡ take 24 known.borrow-index-2.new ++ h.destination =
+      known.index-3.ensures.value.1 ∙ ap (λ l. take 24 known.borrow-index-2.new ++ l) known.copy_from_slice-3.ensures.value in
+    written (before_addresses h) h.source h.destination (drop 8 (replicate 40 0)) (drop 24 old)
+      old known.borrow-index-2.new known.borrow-index-3.new refl known.ranges.header-source-length
+      (known.index.ensures.value.1 ∙ ap (λ l. l ++ drop 8 (replicate 40 0)) first) second third
