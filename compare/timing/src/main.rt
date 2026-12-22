@@ -24,7 +24,8 @@ fn time(bytes: &[u8]) -> u64 {
             best = took;
         }
     }
-    best * 10 / calls
+    // Saturating, so that there is no overflow to rule out.
+    best.saturating_mul(10) / calls
 }
 
 #[unconfined]
