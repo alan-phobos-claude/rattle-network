@@ -4,6 +4,7 @@
 
 mod buffers;
 mod endpoint;
+mod stack;
 mod state;
 mod tcp;
 mod timer;
