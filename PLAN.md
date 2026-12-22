@@ -16,9 +16,9 @@ As of 22 December 2026. "Proved" means that a full `bazel build` accepts it, wit
 | `wire/`: checksum, IPv4, IPv6, UDP and TCP headers | Proved, and tested against smoltcp 0.14.0 |
 | `tcp/`: sequence numbers, send buffer, receive buffer with reassembly, connection states | Proved, and tested against smoltcp 0.14.0 |
 | `tcp/`: timers and retransmission, congestion control (NewReno) | Proved, and tested in smoltcp's scenarios and over a simulated network with loss |
-| `tcp/`: the step that joins it all | Not started |
+| `tcp/`: `endpoint`, the step that joins it all | Proved, up to two endpoints and a lossy network between them. Tested in smoltcp's scenarios, and against itself and smoltcp over a simulated network |
 | UDP sockets, IP fragments, ARP, ICMP, neighbor discovery, Ethernet, the interface, drivers | Not started |
-| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | Can't be measured before there is a whole stack. `compare/stack` has smoltcp's side |
+| The goal: bandwidth, round trips and packet rate no worse than smoltcp's | TCP segments in memory: `compare/stack` runs `endpoint` with small IP and TCP glue next to smoltcp's whole stack, and it is no slower but for some noise at the largest packets. UDP and a whole stack are still to come |
 
 ## 1. What Rattle gives us, and what it doesn't
 
@@ -123,16 +123,16 @@ Proofs cover the implementation against the spec. Tests cover the spec against r
 
 ## 7. Design: the TCP state machine (M4)
 
-`seq`, `ring`, `send`, `receive`, `state`, `timer` and `congestion` are written and proved, and `step` is not started. The
+All of it is written and proved, and `endpoint` has the step. The
 wire formats that it needs are done: the TCP header with its options, and the checksum over an IPv4 or IPv6 pseudo-header.
 
 **IP versions.** The state machine never looks at an address. It gets segments that `wire::tcp::parse` accepted, and
 connections are found by a key that holds `pseudo::Addresses` and the ports. IPv4 and IPv6 differ in that key, in the
 checksum, and in the MSS (RFC 9293, 3.7.1).
 
-**One pure step.** `step(connection, event, now) -> (connection, actions)`, where an event is a segment, a call by the
-application (open, send, receive, close, abort) or a timer. The actions are at most a fixed number of segments to
-send, bytes to deliver, and timers to set. It does no IO, and gets the time and the initial sequence number as arguments.
+**Pure steps.** `endpoint` has a call for each event: `arrives` for a segment, `write`, `read`, `close` and `abort` for the
+application, and `next`, which gives one segment to send at a time until there is none. `deadline` says when to ask
+again. None does IO, and they get the time, the initial sequence number and the rings as arguments.
 
 **States.** The eleven of RFC 9293, 3.3.2: LISTEN, SYN-SENT, SYN-RECEIVED, ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2,
 CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT, and CLOSED, which is the free slot. LISTEN is a type of its own, since it
@@ -150,7 +150,7 @@ and what the options agreed on. SND.WL2, ISS and IRS are only in the spec, since
 | `receive` (done) | The receive buffer and reassembly, with a fixed number of gaps. `seq::part` says what to copy and where | P6: what the application gets is a prefix of the peer's stream (`gets-prefix`). P7: nothing is stored beyond the window, whose end never moves back |
 | `timer` (done) | RTO (RFC 6298), zero-window probes, delayed ACKs, TIME-WAIT, keep-alive, the user timeout, and a limit on challenge ACKs | P9: while anything is in flight, or waits for a window, a timer runs and expires within a minute (`kept` in `tcp/lemmas/Timer.antt`). RTO stays between its bounds, and no text waits 500 ms for its ACK |
 | `congestion` (done) | Slow start, congestion avoidance, fast retransmit and NewReno's fast recovery, or none of its limits. What to send again after a timeout | Each rule of RFC 5681 and 6582 as they give it. It never widens what the peer's window allows, and cwnd is never less than one segment |
-| `step` | The step itself, which calls the others | The invariant that joins them holds after every step |
+| `endpoint` (done) | The steps, which call the others: what to send and when, silly windows and Nagle's algorithm, duplicate ACKs, timestamps and PAWS | `Sound` in `tcp/specs/Endpoint.antt` ties the parts' numbers together and holds after every step. P5, P6, P7 and P9 for a whole endpoint, and `delivered` in `tcp/lemmas/Network.antt` for two of them |
 
 **The spec.** `tcp/specs` has a relation for the step, since the RFC leaves choices open (when to acknowledge, how much to send). It
 follows 3.10 section by section, so that it can be read next to the RFC, and works on the unbounded stream and
@@ -160,7 +160,8 @@ then only in `seq` and in that invariant.
 **P6 has two halves.** The first is for one endpoint: if the segments that it accepts carry bytes of one stream, it
 delivers a prefix of that stream. The second joins two endpoints and a network that may lose, repeat, reorder and
 delay segments. It needs an assumption, which goes into its statement: no segment lives longer than it takes the
-sequence numbers to come around (RFC 9293, 3.4.3; RFC 7323's PAWS makes that realistic at high speeds).
+sequence numbers to come around (RFC 9293, 3.4.3; RFC 7323's PAWS makes that realistic at high speeds). Both are proved:
+the second is `Correct` in `tcp/specs/Network.antt`, where that assumption is `IsRecent`. It says nothing of progress.
 
 **Order.** `receive`, `send`, `state`, `timer`, and then `step`. The first two are functions with contracts like those
 of `wire/` and need no state machine. Each is also tested against smoltcp's
@@ -178,7 +179,6 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 - A FIN outside of the window waits, by the table of 3.10.7.4. smoltcp and Linux take one at a full window.
 - An ACK older than SND.UNA changes no window but moves SND.WL1, which could otherwise fall 2^31 behind.
 - A FIN behind a gap isn't remembered, so the peer sends it again. smoltcp does the same.
-- Timestamps are agreed on, and PAWS (RFC 7323, 5) is still missing.
 
 **Where `timer` and `congestion` had to choose.**
 - Times are microseconds in 64 bits. Milliseconds would make every round trip in a data center 0.
@@ -188,6 +188,15 @@ that again. `receive` keeps four gaps, as smoltcp does. Urgent data is ordinary 
 - A window of 0 is probed on the persist timer also while something is in flight.
 - The user timeout counts from the peer's last progress, or its last answer to a probe. An idle connection has none.
 - Limited transmit (RFC 3042), SACK and undoing a spurious timeout are still missing.
+
+**Where `endpoint` had to choose.**
+- `next` settles the timers, so `deadline` holds once `next` has given `None`.
+- Nagle's algorithm is a setting. A segment also goes out if it fills half of the peer's largest window.
+- The window's edge never moves back but by rounding: with window scaling a header can't say the last few bytes.
+- A segment without the agreed timestamps is dropped, but for a RST. An old one gets an ACK, at most one a second.
+- TS.Recent also comes from a segment that ends at Last.ACK.sent, so that a segment sent again has its time echoed.
+- What waits behind a gap is forgotten when a FIN arrives, since nothing can come after that.
+- A fast retransmit stays inside the peer's window, which smoltcp's doesn't.
 
 **The goal** is smoltcp's bandwidth, round-trip time and packet rate in `compare/stack`, or better. So the data path
 copies a byte at most twice from application to application on each side, and allocates nothing.

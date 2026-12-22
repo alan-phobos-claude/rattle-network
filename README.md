@@ -4,7 +4,8 @@ A formally verified, high-performance TCP/UDP network stack for IPv4 and IPv6, w
 [Rattle](https://github.com/anthropics/rattle).
 
 Status: the first crate, [`wire`](wire/README.md), has proved IPv4, IPv6, UDP and TCP headers and their checksums.
-`tcp` has proved sequence numbers, send and receive buffers and the connection states so far. See [PLAN.md](PLAN.md) for the rest.
+`tcp` has a proved TCP endpoint: whatever a network loses, repeats, reorders or delays, one side reads a prefix of what
+the other wrote. There is no whole stack yet. See [PLAN.md](PLAN.md) for the rest.
 
 ## Building
 
@@ -33,6 +34,7 @@ bazel run //compare/timing                # time the checksum in a proved progra
 bazel run //compare/buffers               # time TCP's buffers in a proved program
 bazel run //compare/sending               # time writing packets in a proved program
 (cd compare && cargo run --release --bin buffers)   # the same with smoltcp's, or `--bin sending`
+tools/compare.sh stack                    # TCP segments through both stacks, in one unproved program
 ```
 
 License: MIT.
